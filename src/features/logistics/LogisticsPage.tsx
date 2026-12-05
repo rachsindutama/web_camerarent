@@ -367,10 +367,12 @@ export function LogisticsPage() {
       ) : (
         <div className="space-y-4">
           {deliveries.map((booking) => {
-            const currentStatus = booking.courierStatus ?? 'pending_dispatch';
+            const isCompleted = booking.bookingStatus === 'completed';
+            const currentStatus: CourierStatus = isCompleted
+              ? 'returned'
+              : booking.courierStatus ?? 'pending_dispatch';
             const currentIdx = courierSteps.findIndex((s) => s.key === currentStatus);
             const nextStep = courierSteps[currentIdx + 1];
-            const isCompleted = booking.bookingStatus === 'completed';
             const paySummary = getBookingPaymentSummary(booking);
             const isZeroPaid = paySummary.verifiedAmount <= 0 && !paySummary.isBaseFullyPaid;
             const hasRemainingBalance = !isZeroPaid && !paySummary.isBaseFullyPaid && !isCompleted;

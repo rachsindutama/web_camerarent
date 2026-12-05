@@ -300,6 +300,90 @@ export async function syncAvailabilitySlotStatus(
 }
 
 /**
+ * Re-acquires `unit_locks` and `availability_slots` inside a Firestore transaction when
+ * a Superadmin rolls back a `completed` or `cancelled` booking back into an active state.
+ * Throws if any unit has since been booked for an overlapping window.
+ */
+export async function reacquireBookingLocks(
+  booking: Booking,
+  targetStatus: BookingStatus
+): Promise<void> {
+  if (!db) throw new Error('Firestore is not initialized.');
+  const firestore = db;
+
+  await runTransaction(firestore, async (tx) => {
+    const staleCutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    const lockEntries: Array<{
+      unitId: string;
+      lockRef: ReturnType<typeof doc>;
+      activeSlots: UnitLockSlot[];
+    }> = [];
+
+    for (const item of booking.items) {
+      const lockRef = doc(firestore, 'unit_locks', item.unitId);
+      const lockSnap = await tx.get(lockRef);
+      const existingSlots: UnitLockSlot[] = lockSnap.exists()
+        ? ((lockSnap.data() as Partial<UnitLockDoc>).slots ?? [])
+        : [];
+
+      const activeSlots = existingSlots.filter(
+        (s) =>
+          s.bookingId !== booking.id &&
+          Boolean(s.bufferEndDate?.toMillis) &&
+          s.bufferEndDate.toMillis() > staleCutoffMs
+      );
+
+      const conflict = activeSlots.find((s) =>
+        isOverlapping(
+          booking.startDate.toDate(),
+          booking.bufferEndDate.toDate(),
+          s.startDate.toDate(),
+          s.bufferEndDate.toDate()
+        )
+      );
+      if (conflict) {
+        throw new Error(
+          `Tidak dapat rollback: unit ${item.serialNumber} sudah terpakai oleh booking lain pada jadwal tersebut.`
+        );
+      }
+
+      lockEntries.push({ unitId: item.unitId, lockRef, activeSlots });
+    }
+
+    const lockSlot: UnitLockSlot = {
+      bookingId: booking.id,
+      startDate: booking.startDate,
+      endDate: booking.endDate,
+      bufferEndDate: booking.bufferEndDate,
+    };
+
+    const nowTs = Timestamp.now();
+    for (const entry of lockEntries) {
+      tx.set(entry.lockRef, {
+        tenantId: booking.tenantId,
+        unitId: entry.unitId,
+        slots: [...entry.activeSlots, lockSlot],
+        updatedAt: nowTs,
+      } satisfies UnitLockDoc);
+    }
+
+    tx.set(
+      doc(firestore, 'availability_slots', booking.id),
+      {
+        tenantId: booking.tenantId,
+        bookingId: booking.id,
+        unitIds: booking.items.map((i) => i.unitId),
+        startDate: booking.startDate,
+        endDate: booking.endDate,
+        bufferEndDate: booking.bufferEndDate,
+        bookingStatus: targetStatus,
+      } satisfies AvailabilitySlot,
+      { merge: true }
+    );
+  });
+}
+
+/**
  * Utility to compute rental days (minimum 1 day, rounded up by 24h billing cycles)
  */
 export function calculateRentalDays(startDate: Date, endDate: Date): number {

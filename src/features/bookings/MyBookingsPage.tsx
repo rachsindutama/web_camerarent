@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   collection,
@@ -80,6 +81,8 @@ export function MyBookingsPage() {
   const [search, setSearch] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const expiredSweepIdsRef = useRef<Set<string>>(new Set());
+  const [searchParams, setSearchParams] = useSearchParams();
+  const autoOpenedPayIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -213,6 +216,19 @@ export function MyBookingsPage() {
       suggestPaymentStageName(booking, defaultAmount, summary.remainingUncommitted, tx)
     );
   };
+
+  useEffect(() => {
+    const payId = searchParams.get('pay');
+    if (!payId || bookings.length === 0 || autoOpenedPayIdRef.current === payId) return;
+    const target = bookings.find((b) => b.id === payId);
+    if (!target) return;
+
+    autoOpenedPayIdRef.current = payId;
+    openUploadPaymentModal(target);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('pay');
+    setSearchParams(nextParams, { replace: true });
+  }, [bookings, searchParams, setSearchParams]);
 
   const handleUploadProof = async () => {
     if (!db || !proofTarget || !userProfile) return;

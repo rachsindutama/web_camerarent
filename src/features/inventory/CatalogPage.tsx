@@ -4,12 +4,16 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { collection, getDocs, query, Timestamp, where } from 'firebase/firestore';
 import {
   AlertTriangle,
+  ArrowRight,
   CalendarClock,
   Camera,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
+  Clock,
+  Copy,
   Crosshair,
   Lock,
   MapPin,
@@ -43,11 +47,20 @@ import type { CheckoutAuthSummary } from '@/components/shared/AuthDialog';
 import { ImagePreviewModal, type PreviewImageItem } from '@/components/shared/ImagePreviewModal';
 import { LocationPickerModal } from '@/components/shared/LocationPickerModal';
 import { MembershipBadge } from '@/components/shared/MembershipBadge';
+import { SerialNumberTag } from '@/components/shared/SerialNumberTag';
 import { StatusBadge } from '@/components/shared/StatusBadge';
 import { EmptyState } from '@/components/shared/EmptyState';
 import { ProductDetailModal } from '@/features/inventory/ProductDetailModal';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -107,6 +120,28 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
   const [previewTitle, setPreviewTitle] = useState('Foto Alat');
   const [detailEquipmentId, setDetailEquipmentId] = useState<string | null>(null);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [createdBookingModal, setCreatedBookingModal] = useState<{
+    bookingId: string;
+    invoiceNumber: string;
+    totalAmount: number;
+    deposit: number;
+    items: BookingItem[];
+    branchName: string;
+    bankDetails?: { bankName: string; accountNumber: string; accountHolder: string };
+    renterName?: string;
+    isOperatorCreated: boolean;
+    expiresAtMs: number;
+  } | null>(null);
+  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!createdBookingModal) return;
+    setCountdownNowMs(Date.now());
+    const interval = window.setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [createdBookingModal]);
 
   // Assisted / Walk-in Booking: Admin & Superadmin pick target Member
   const [selectedRenterUid, setSelectedRenterUid] = useState('');
@@ -468,8 +503,10 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
       const bufferEndDate = new Date(
         endDate.getTime() + activeTenant.bufferHours * 60 * 60 * 1000
       );
+      const generatedInvoice = generateInvoiceNumber();
+      let allocatedBookingItems: BookingItem[] = [];
 
-      await allocateAndCreateBooking(
+      const bookingId = await allocateAndCreateBooking(
         activeTenant.id,
         expandedDescriptors.map((d) => d.equipmentId),
         startDate,
@@ -487,9 +524,10 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
               ...(desc.bundleId ? { bundleId: desc.bundleId } : {}),
             };
           });
+          allocatedBookingItems = bookingItems;
 
           return {
-            invoiceNumber: generateInvoiceNumber(),
+            invoiceNumber: generatedInvoice,
             tenantId: activeTenant.id,
             userId: isOperator && selectedRenter ? selectedRenter.uid : userProfile.uid,
             items: bookingItems,
@@ -523,24 +561,27 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
       clearCart();
       await queryClient.invalidateQueries({ queryKey: ['availability'] });
       await queryClient.invalidateQueries({ queryKey: ['bookings'] });
-      if (isOperator && selectedRenter) {
-        toast.success(
-          tx(
-            `Booking created for ${selectedRenter.displayName}. Proceed to verification in Bookings.`,
-            `Booking berhasil dibuat atas nama ${selectedRenter.displayName}. Lanjutkan verifikasi di menu Booking.`
-          )
-        );
+      await queryClient.invalidateQueries({ queryKey: ['sidebar-badges'] });
+
+      const operatorCreated = Boolean(isOperator && selectedRenter);
+      const createdForName = selectedRenter?.displayName;
+      if (operatorCreated) {
         setSelectedRenterUid('');
-        navigate('/admin/bookings');
-      } else {
-        toast.success(
-          tx(
-            'Booking locked with serial numbers allocated. Upload transfer proof to confirm.',
-            'Booking terkunci dengan nomor seri teralokasi. Unggah bukti transfer untuk konfirmasi.'
-          )
-        );
-        navigate('/bookings');
       }
+
+      const safeExpiryHours = Math.max(1, settings.paymentExpiryHours || 2);
+      setCreatedBookingModal({
+        bookingId,
+        invoiceNumber: generatedInvoice,
+        totalAmount,
+        deposit,
+        items: allocatedBookingItems,
+        branchName: activeTenant.name,
+        bankDetails: activeTenant.bankDetails,
+        renterName: createdForName,
+        isOperatorCreated: operatorCreated,
+        expiresAtMs: Date.now() + safeExpiryHours * 60 * 60 * 1000,
+      });
     } catch (error) {
       console.error('Checkout error:', error);
       toast.error(
@@ -1678,6 +1719,192 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
           />
         );
       })()}
+      {/* Post-Booking Confirmation & Payment Direction Popup */}
+      <Dialog
+        open={Boolean(createdBookingModal)}
+        onOpenChange={(open) => {
+          if (!open) setCreatedBookingModal(null);
+        }}
+      >
+        <DialogContent className="flex max-h-[88vh] max-w-lg flex-col gap-0 overflow-hidden p-0">
+          <DialogHeader className="shrink-0 border-b border-zinc-200 px-6 py-4 pr-12">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" strokeWidth={2} />
+              <DialogTitle className="text-sm font-semibold text-zinc-950">
+                {tx('Booking Locked — Proceed to Payment', 'Booking Berhasil Dikunci — Lanjut ke Pembayaran')}
+              </DialogTitle>
+            </div>
+            <DialogDescription className="mt-1 font-mono text-[11px] text-zinc-500">
+              {createdBookingModal?.invoiceNumber} · {createdBookingModal?.branchName}
+              {createdBookingModal?.renterName ? ` · ${createdBookingModal.renterName}` : ''}
+            </DialogDescription>
+          </DialogHeader>
+
+          {createdBookingModal ? (() => {
+            const remainingMs = Math.max(0, createdBookingModal.expiresAtMs - countdownNowMs);
+            const totalSeconds = Math.floor(remainingMs / 1000);
+            const hours = Math.floor(totalSeconds / 3600);
+            const minutes = Math.floor((totalSeconds % 3600) / 60);
+            const seconds = totalSeconds % 60;
+            const formattedCountdown = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+            const isCritical = remainingMs <= 15 * 60 * 1000;
+
+            return (
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-xs">
+              <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-mono text-[10px] uppercase text-zinc-400">
+                      {tx('Total Payable', 'Total Tagihan')}
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold text-zinc-950">
+                      <CurrencyText amount={createdBookingModal.totalAmount} />
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      {createdBookingModal.deposit > 0
+                        ? tx(
+                            `Includes Rp ${createdBookingModal.deposit.toLocaleString('id-ID')} refundable security deposit.`,
+                            `Termasuk deposit jaminan Rp ${createdBookingModal.deposit.toLocaleString('id-ID')} (dapat dikembalikan).`
+                          )
+                        : tx(
+                            'Zero security deposit (Premium member perk active).',
+                            'Bebas deposit jaminan (keuntungan member Premium aktif).'
+                          )}
+                    </p>
+                  </div>
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
+                      remainingMs === 0 || isCritical
+                        ? 'border-red-200 bg-red-50 text-red-700'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                    {remainingMs === 0
+                      ? tx('Payment expired', 'Batas bayar habis')
+                      : `${tx('Pay within', 'Sisa waktu')} ${formattedCountdown}`}
+                  </span>
+                </div>
+                <p className="mt-2 border-t border-zinc-200/80 pt-2 text-[11px] text-zinc-600">
+                  {tx(
+                    'You can pay in full or transfer a DP installment first, then upload the receipt.',
+                    'Anda dapat membayar lunas atau transfer DP terlebih dahulu, lalu unggah bukti transfer.'
+                  )}
+                </p>
+              </div>
+
+              {createdBookingModal.bankDetails ? (
+                <div className="flex items-center justify-between gap-3 rounded-md border border-zinc-200 bg-white px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <p className="font-mono text-[10px] uppercase text-zinc-400">
+                      {tx('Transfer Destination', 'Rekening Tujuan Transfer')}
+                    </p>
+                    <p className="mt-0.5 font-mono text-xs font-semibold text-zinc-950">
+                      {createdBookingModal.bankDetails.bankName} ·{' '}
+                      {createdBookingModal.bankDetails.accountNumber}
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      a/n {createdBookingModal.bankDetails.accountHolder}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 shrink-0 px-2.5 text-[11px]"
+                    onClick={() => {
+                      const acct = createdBookingModal.bankDetails?.accountNumber;
+                      if (!acct || !navigator.clipboard) return;
+                      void navigator.clipboard.writeText(acct);
+                      toast.success(
+                        tx('Account number copied.', 'Nomor rekening disalin.')
+                      );
+                    }}
+                  >
+                    <Copy className="h-3 w-3" strokeWidth={1.5} />
+                    {tx('Copy', 'Salin')}
+                  </Button>
+                </div>
+              ) : null}
+
+              <div className="space-y-1.5">
+                <p className="font-mono text-[10px] uppercase text-zinc-400">
+                  {tx('Allocated Physical Units', 'Unit Fisik Teralokasi')} (
+                  {createdBookingModal.items.length})
+                </p>
+                <div className="max-h-36 divide-y divide-zinc-100 overflow-y-auto rounded-md border border-zinc-200 bg-white">
+                  {createdBookingModal.items.map((item) => (
+                    <div
+                      key={item.unitId}
+                      className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]"
+                    >
+                      <span className="truncate font-medium text-zinc-900">
+                        {item.equipmentName}
+                      </span>
+                      <SerialNumberTag serialNumber={item.serialNumber} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+            );
+          })() : null}
+
+          <DialogFooter className="shrink-0 border-t border-zinc-200 bg-zinc-50/70 px-6 py-3">
+            {createdBookingModal?.isOperatorCreated ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setCreatedBookingModal(null)}
+                >
+                  {tx('Stay on Catalog', 'Tetap di Katalog')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    const targetId = createdBookingModal.bookingId;
+                    setCreatedBookingModal(null);
+                    navigate(`/admin/bookings?open=${targetId}`);
+                  }}
+                >
+                  {tx('Open Booking & Payment', 'Buka Booking & Pembayaran')}
+                  <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setCreatedBookingModal(null);
+                    navigate('/bookings');
+                  }}
+                >
+                  {tx('View My Bookings', 'Lihat Pesanan Saya')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    const targetId = createdBookingModal?.bookingId;
+                    setCreatedBookingModal(null);
+                    navigate(targetId ? `/bookings?pay=${targetId}` : '/bookings');
+                  }}
+                >
+                  {tx('Proceed to Payment', 'Lanjut ke Pembayaran')}
+                  <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </Button>
+              </>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       </div>
     </div>
   );

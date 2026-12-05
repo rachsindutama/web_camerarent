@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   addDoc,
@@ -22,6 +23,7 @@ import {
   Clock,
   Eye,
   FileDown,
+  RotateCcw,
   Search,
   ShieldAlert,
   Store,
@@ -42,6 +44,8 @@ import {
   applyOverdueFineOp,
   cancelBookingOp,
   completeCleanReturnOp,
+  getAllowedRollbackTargets,
+  rollbackBookingStatusOp,
   savePreRentalChecklistOp,
   submitDamageReportOp,
   type DamageReportUnitEntry,
@@ -92,6 +96,7 @@ import type {
   Booking,
   BookingPayment,
   BookingStatus,
+  CourierStatus,
   DamageReport,
   Transaction,
   UserProfile,
@@ -145,6 +150,8 @@ export function AdminBookingsPage() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const expiredSweepIdsRef = useRef<Set<string>>(new Set());
   const confirmedSweepIdsRef = useRef<Set<string>>(new Set());
+  const [searchParams, setSearchParams] = useSearchParams();
+  const autoOpenedBookingIdRef = useRef<string | null>(null);
 
   // Pre-rental handover dialog (triggered from Booking Detail Modal)
   const [handoverTarget, setHandoverTarget] = useState<Booking | null>(null);
@@ -204,6 +211,18 @@ export function AdminBookingsPage() {
   const [directPayFile, setDirectPayFile] = useState<File | null>(null);
   const [directPayProofUrl, setDirectPayProofUrl] = useState('');
   const [savingDirectPay, setSavingDirectPay] = useState(false);
+
+  // Incomplete courier return confirmation (G2)
+  const [cleanReturnConfirmTarget, setCleanReturnConfirmTarget] = useState<Booking | null>(null);
+
+  // Superadmin status rollback modal (G1)
+  const [rollbackTarget, setRollbackTarget] = useState<Booking | null>(null);
+  const [rollbackToStatus, setRollbackToStatus] = useState<BookingStatus>('confirmed');
+  const [rollbackCourierStatus, setRollbackCourierStatus] =
+    useState<CourierStatus>('pickup_scheduled');
+  const [rollbackCleanupTx, setRollbackCleanupTx] = useState(true);
+  const [rollbackReason, setRollbackReason] = useState('');
+  const [savingRollback, setSavingRollback] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -322,6 +341,19 @@ export function AdminBookingsPage() {
     });
   }, [bookings, queryClient]);
 
+  useEffect(() => {
+    const openId = searchParams.get('open');
+    if (!openId || bookings.length === 0 || autoOpenedBookingIdRef.current === openId) return;
+    const target = bookings.find((b) => b.id === openId);
+    if (!target) return;
+
+    autoOpenedBookingIdRef.current = openId;
+    setDetailBookingId(target.id);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('open');
+    setSearchParams(nextParams, { replace: true });
+  }, [bookings, searchParams, setSearchParams]);
+
   const isWaitingPaymentVerification = (b: Booking) =>
     b.bookingStatus === 'waiting_verification' ||
     (b.bookingStatus === 'pending_payment' && b.paymentStatus === 'waiting_verification');
@@ -409,6 +441,7 @@ export function AdminBookingsPage() {
   const invalidateAllBookingQueries = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['bookings'] }),
+      queryClient.invalidateQueries({ queryKey: ['logistics'] }),
       queryClient.invalidateQueries({ queryKey: ['transactions'] }),
       queryClient.invalidateQueries({ queryKey: ['equipment_units'] }),
       queryClient.invalidateQueries({ queryKey: ['availability'] }),
@@ -962,7 +995,7 @@ export function AdminBookingsPage() {
     }
   };
 
-  const handleCleanReturn = async (booking: Booking) => {
+  const executeCleanReturn = async (booking: Booking) => {
     const bookingTenant = tenantById[booking.tenantId] ?? activeTenant;
     if (!userProfile || !bookingTenant) return;
     setBusyId(booking.id);
@@ -973,6 +1006,7 @@ export function AdminBookingsPage() {
         userProfile.uid
       );
       await invalidateAllBookingQueries();
+      setCleanReturnConfirmTarget(null);
       toast.success(
         finalOverdueFine > 0
           ? tx(
@@ -992,6 +1026,64 @@ export function AdminBookingsPage() {
           : tx('Failed to complete clean return.', 'Gagal menyelesaikan pengembalian.')
       );
     } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCleanReturn = (booking: Booking) => {
+    if (booking.logisticsType === 'delivery' && booking.courierStatus !== 'returned') {
+      setCleanReturnConfirmTarget(booking);
+      return;
+    }
+    void executeCleanReturn(booking);
+  };
+
+  const openRollbackDialog = (booking: Booking) => {
+    const targets = getAllowedRollbackTargets(booking);
+    if (targets.length === 0) return;
+    setRollbackTarget(booking);
+    setRollbackToStatus(targets[0]);
+    setRollbackCourierStatus('pickup_scheduled');
+    setRollbackCleanupTx(
+      booking.bookingStatus === 'completed' ||
+        booking.bookingStatus === 'cancelled' ||
+        booking.bookingStatus === 'overdue'
+    );
+    setRollbackReason('');
+  };
+
+  const handleConfirmRollback = async () => {
+    if (!userProfile || !rollbackTarget || userProfile.role !== 'superadmin') return;
+    setSavingRollback(true);
+    setBusyId(rollbackTarget.id);
+    try {
+      const { removedTransactions } = await rollbackBookingStatusOp(
+        rollbackTarget,
+        {
+          targetStatus: rollbackToStatus,
+          cleanupSettlementTransactions: rollbackCleanupTx,
+          targetCourierStatus: rollbackCourierStatus,
+          reason: rollbackReason,
+        },
+        userProfile.uid
+      );
+      await invalidateAllBookingQueries();
+      toast.success(
+        tx(
+          `${rollbackTarget.invoiceNumber} rolled back to "${rollbackToStatus}"${removedTransactions > 0 ? ` (${removedTransactions} settlement entries cleaned)` : ''}.`,
+          `${rollbackTarget.invoiceNumber} di-rollback ke "${rollbackToStatus}"${removedTransactions > 0 ? ` (${removedTransactions} entri penyelesaian dibersihkan)` : ''}.`
+        )
+      );
+      setRollbackTarget(null);
+    } catch (error) {
+      console.error('Rollback error:', error);
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : tx('Failed to rollback booking status.', 'Gagal melakukan rollback status booking.')
+      );
+    } finally {
+      setSavingRollback(false);
       setBusyId(null);
     }
   };
@@ -1564,13 +1656,17 @@ export function AdminBookingsPage() {
           selectedBooking && isActiveOrOverdue
             ? calculateOverdueFine(selectedBooking, selectedTenant)
             : null;
+        const isSuperAdmin = userProfile?.role === 'superadmin';
+        const rollbackTargets =
+          isSuperAdmin && selectedBooking ? getAllowedRollbackTargets(selectedBooking) : [];
 
         const hasActions = Boolean(
           selectedBooking &&
             (canVerify ||
               canRecordDirectPayment ||
               isReadyForHandover ||
-              isActiveOrOverdue)
+              isActiveOrOverdue ||
+              rollbackTargets.length > 0)
         );
 
         return (
@@ -1695,7 +1791,7 @@ export function AdminBookingsPage() {
                               )
                             : undefined
                         }
-                        onClick={() => void handleCleanReturn(selectedBooking)}
+                        onClick={() => handleCleanReturn(selectedBooking)}
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                         {overdueCalc?.isOverdue && selectedBooking.overdueFine === 0
@@ -1703,6 +1799,19 @@ export function AdminBookingsPage() {
                           : tx('Return & Refund', 'Kembali & Refund')}
                       </Button>
                     </>
+                  ) : null}
+
+                  {isSuperAdmin && rollbackTargets.length > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8 whitespace-nowrap border-zinc-300 text-xs text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
+                      disabled={busyId === selectedBooking.id}
+                      onClick={() => openRollbackDialog(selectedBooking)}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      Rollback
+                    </Button>
                   ) : null}
                 </>
               ) : undefined
@@ -2004,7 +2113,7 @@ export function AdminBookingsPage() {
                             {tx('Bank Transfer', 'Transfer Bank')}
                           </SelectItem>
                           <SelectItem value="cash">
-                            {tx('Cash (Counter)', 'Tunai (Loket Cabang)')}
+                            {tx('Cash', 'Tunai')}
                           </SelectItem>
                           <SelectItem value="qris">QRIS</SelectItem>
                         </SelectContent>
@@ -2146,7 +2255,7 @@ export function AdminBookingsPage() {
                                 {tx('Bank Transfer', 'Transfer Bank')}
                               </SelectItem>
                               <SelectItem value="cash">
-                                {tx('Cash (Counter)', 'Tunai (Loket Cabang)')}
+                                {tx('Cash', 'Tunai')}
                               </SelectItem>
                               <SelectItem value="qris">QRIS</SelectItem>
                             </SelectContent>
@@ -2386,7 +2495,7 @@ export function AdminBookingsPage() {
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="cash">{tx('Cash (Counter)', 'Tunai (Loket Cabang)')}</SelectItem>
+                            <SelectItem value="cash">{tx('Cash', 'Tunai')}</SelectItem>
                             <SelectItem value="bank_transfer">
                               {tx('Bank Transfer', 'Transfer Bank')}
                             </SelectItem>
@@ -2494,7 +2603,7 @@ export function AdminBookingsPage() {
                     {tx('Bank Transfer', 'Transfer Bank')}
                   </SelectItem>
                   <SelectItem value="cash">
-                    {tx('Cash (Counter)', 'Tunai (Loket Cabang)')}
+                    {tx('Cash', 'Tunai')}
                   </SelectItem>
                   <SelectItem value="qris">QRIS</SelectItem>
                 </SelectContent>
@@ -2565,6 +2674,207 @@ export function AdminBookingsPage() {
               {savingReject
                 ? tx('Rejecting...', 'Menolak...')
                 : tx('Reject Proof', 'Tolak Bukti')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Incomplete Courier Confirmation Dialog (G2) */}
+      <Dialog
+        open={Boolean(cleanReturnConfirmTarget)}
+        onOpenChange={(o) =>
+          !o && busyId !== cleanReturnConfirmTarget?.id && setCleanReturnConfirmTarget(null)
+        }
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {tx('Confirm Return Before Courier Finish?', 'Selesaikan Sebelum Kurir Kembali?')}
+            </DialogTitle>
+            <DialogDescription>
+              {cleanReturnConfirmTarget
+                ? tx(
+                    `${cleanReturnConfirmTarget.invoiceNumber} is a delivery booking whose courier status is currently "${(cleanReturnConfirmTarget.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}". Confirm that all gear has arrived back at the branch. Courier status will automatically sync to Returned / Completed.`,
+                    `Status kurir ${cleanReturnConfirmTarget.invoiceNumber} saat ini masih "${(cleanReturnConfirmTarget.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}". Pastikan seluruh alat sudah kembali di cabang. Status kurir akan otomatis disinkronkan ke Selesai.`
+                  )
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={Boolean(cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.id)}
+              onClick={() => setCleanReturnConfirmTarget(null)}
+            >
+              {tx('Cancel', 'Batal')}
+            </Button>
+            <Button
+              disabled={Boolean(cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.id)}
+              onClick={() => {
+                if (cleanReturnConfirmTarget) {
+                  void executeCleanReturn(cleanReturnConfirmTarget);
+                }
+              }}
+            >
+              {cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.id
+                ? tx('Completing...', 'Menyelesaikan...')
+                : tx('Yes, Complete & Sync Courier', 'Ya, Selesaikan & Sinkronkan Kurir')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Superadmin Booking Status Rollback Dialog (G1) */}
+      <Dialog
+        open={Boolean(rollbackTarget)}
+        onOpenChange={(o) => !o && !savingRollback && setRollbackTarget(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <RotateCcw className="h-4 w-4 text-zinc-700" strokeWidth={1.75} />
+              {tx('Superadmin Status Rollback', 'Rollback Status Booking')} —{' '}
+              {rollbackTarget?.invoiceNumber}
+            </DialogTitle>
+            <DialogDescription>
+              {rollbackTarget
+                ? tx(
+                    `Revert "${rollbackTarget.bookingStatus}" back to a previous operational stage while synchronizing SN locks, courier checkpoints, and Cash Flow.`,
+                    `Kembalikan status "${rollbackTarget.bookingStatus}" ke tahap sebelumnya sekaligus menyinkronkan kunci unit SN, kurir, dan Buku Kas.`
+                  )
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+
+          {rollbackTarget ? (() => {
+            const targets = getAllowedRollbackTargets(rollbackTarget);
+            const showCourierSelect =
+              rollbackTarget.bookingStatus === 'completed' &&
+              rollbackTarget.logisticsType === 'delivery' &&
+              rollbackToStatus === 'active_rent';
+            const canCleanTx =
+              rollbackTarget.bookingStatus === 'completed' ||
+              rollbackTarget.bookingStatus === 'cancelled' ||
+              rollbackTarget.bookingStatus === 'overdue';
+
+            const statusLabels: Record<BookingStatus, string> = {
+              pending_payment: tx('Pending Payment', 'Menunggu Pembayaran'),
+              waiting_verification: tx('Waiting Verification', 'Menunggu Verifikasi'),
+              confirmed: tx('Confirmed (Ready for Handover)', 'Dikonfirmasi (Siap Serah Terima)'),
+              active_rent: tx('Active Rent', 'Sedang Disewa'),
+              overdue: tx('Overdue', 'Terlambat'),
+              completed: tx('Completed', 'Selesai'),
+              cancelled: tx('Cancelled', 'Dibatalkan'),
+            };
+
+            return (
+              <div className="space-y-3 text-xs">
+                <div className="space-y-1">
+                  <Label>{tx('Rollback Target Status', 'Kembalikan ke Status')}</Label>
+                  <Select
+                    value={rollbackToStatus}
+                    onValueChange={(v) => setRollbackToStatus(v as BookingStatus)}
+                  >
+                    <SelectTrigger className="h-9 bg-white text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {targets.map((st) => (
+                        <SelectItem key={st} value={st}>
+                          {statusLabels[st]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {showCourierSelect ? (
+                  <div className="space-y-1">
+                    <Label>{tx('Reopen Courier Stage To', 'Buka Kembali Status Kurir ke')}</Label>
+                    <Select
+                      value={rollbackCourierStatus}
+                      onValueChange={(v) => setRollbackCourierStatus(v as CourierStatus)}
+                    >
+                      <SelectTrigger className="h-9 bg-white text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="pending_dispatch">
+                          {tx('Pending Dispatch', 'Menunggu Kirim')}
+                        </SelectItem>
+                        <SelectItem value="out_for_delivery">
+                          {tx('Out for Delivery', 'Sedang Dikirim')}
+                        </SelectItem>
+                        <SelectItem value="delivered">
+                          {tx('Delivered to Set', 'Tiba di Lokasi')}
+                        </SelectItem>
+                        <SelectItem value="pickup_scheduled">
+                          {tx('Pickup Scheduled', 'Jadwal Jemput')}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ) : null}
+
+                {canCleanTx ? (
+                  <label className="flex cursor-pointer items-start gap-2 rounded-md border border-zinc-200 bg-zinc-50 p-2.5">
+                    <input
+                      type="checkbox"
+                      checked={rollbackCleanupTx}
+                      onChange={(e) => setRollbackCleanupTx(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-zinc-900"
+                    />
+                    <span className="text-[11.5px] leading-relaxed text-zinc-700">
+                      {tx(
+                        'Clean up settlement refunds/fines in Cash Flow Ledger and reset damage/overdue fines.',
+                        'Bersihkan transaksi refund/denda terkait di Buku Kas & reset denda kerusakan/overdue.'
+                      )}
+                    </span>
+                  </label>
+                ) : null}
+
+                <div className="space-y-1">
+                  <Label>{tx('Rollback Note (Optional)', 'Catatan Rollback (Opsional)')}</Label>
+                  <Input
+                    placeholder={tx(
+                      'e.g. Admin accidentally clicked return early...',
+                      'Misal: Admin salah klik selesai sebelum kurir menjemput...'
+                    )}
+                    value={rollbackReason}
+                    onChange={(e) => setRollbackReason(e.target.value)}
+                  />
+                </div>
+
+                <div className="rounded-md border border-zinc-200 bg-zinc-50 p-2.5 text-[11px] text-zinc-600">
+                  {rollbackToStatus === 'active_rent'
+                    ? tx(
+                        'Physical SN units will be marked "rented" and schedule locks re-acquired.',
+                        'Unit SN akan dikembalikan ke status "rented" dan jadwal dikunci ulang.'
+                      )
+                    : tx(
+                        'Physical SN units will return to "available" with schedule lock preserved.',
+                        'Unit SN kembali "available" dengan slot jadwal tetap terkunci untuk booking ini.'
+                      )}
+                </div>
+              </div>
+            );
+          })() : null}
+
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={savingRollback}
+              onClick={() => setRollbackTarget(null)}
+            >
+              {tx('Cancel', 'Batal')}
+            </Button>
+            <Button
+              disabled={savingRollback}
+              onClick={() => void handleConfirmRollback()}
+            >
+              {savingRollback
+                ? tx('Rolling back...', 'Memproses Rollback...')
+                : tx('Confirm Rollback', 'Jalankan Rollback')}
             </Button>
           </DialogFooter>
         </DialogContent>

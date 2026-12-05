@@ -1,9 +1,33 @@
-import { addDoc, collection, doc, Timestamp, updateDoc } from 'firebase/firestore';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  deleteField,
+  doc,
+  getDocs,
+  query,
+  Timestamp,
+  updateDoc,
+  where,
+  type DocumentData,
+  type UpdateData,
+} from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { syncAvailabilitySlotStatus } from '@/lib/availability';
-import { getBookingPaymentSummary, resolveBookingPaymentMethod } from '@/lib/bookingPayments';
+import { reacquireBookingLocks, syncAvailabilitySlotStatus } from '@/lib/availability';
+import {
+  computeNextPaymentStatus,
+  getBookingPaymentSummary,
+  resolveBookingPaymentMethod,
+} from '@/lib/bookingPayments';
 import { calculateOverdueFine } from '@/hooks/useOverdueCalc';
-import type { Booking, DamageReport, Tenant, Transaction } from '@/types/schema';
+import type {
+  Booking,
+  BookingStatus,
+  CourierStatus,
+  DamageReport,
+  Tenant,
+  Transaction,
+} from '@/types/schema';
 
 export interface DamageReportUnitEntry {
   unitId: string;
@@ -116,6 +140,7 @@ export async function completeCleanReturnOp(
       ? `Dikembalikan terlambat (${overdueCalc.billableLateHours} jam lewat grace period) — denda overdue Rp ${finalOverdueFine.toLocaleString('id-ID')} (potong deposit Rp ${deductedForOverdue.toLocaleString('id-ID')}, refund sisa Rp ${netDepositRefund.toLocaleString('id-ID')}).`
       : 'Clean return verified — unit kembali tepat waktu dalam kondisi baik & deposit direfund penuh.';
 
+  const returnedTs = Timestamp.fromDate(now);
   await updateDoc(doc(db, 'bookings', booking.id), {
     bookingStatus: 'completed',
     paymentStatus: netDepositRefund > 0 ? 'refunded' : 'paid',
@@ -126,8 +151,14 @@ export async function completeCleanReturnOp(
       booking.deposit +
       booking.damageFine +
       extraOverdueDue,
-    returnedAt: Timestamp.fromDate(now),
+    returnedAt: returnedTs,
     returnNotes: returnNote,
+    ...(booking.logisticsType === 'delivery'
+      ? {
+          courierStatus: 'returned' as const,
+          'courierTimestamps.returned': booking.courierTimestamps?.returned ?? returnedTs,
+        }
+      : {}),
   });
   await syncAvailabilitySlotStatus(booking.id, 'completed');
 
@@ -391,6 +422,7 @@ export async function submitDamageReportOp(
       ? ` + denda overdue Rp ${finalOverdueFine.toLocaleString('id-ID')}`
       : '';
 
+  const returnedTs = Timestamp.fromDate(now);
   await updateDoc(doc(db, 'bookings', booking.id), {
     damageFine: totalRepairCost,
     overdueFine: finalOverdueFine,
@@ -398,13 +430,19 @@ export async function submitDamageReportOp(
     damagedUnitIds: normalizedEntries.map((e) => e.unitId),
     bookingStatus: 'completed',
     paymentStatus: remainingDepositRefund > 0 ? 'refunded' : 'paid',
-    returnedAt: Timestamp.fromDate(now),
+    returnedAt: returnedTs,
     returnNotes: `Dikembalikan dengan laporan kerusakan (${normalizedEntries.length} unit: ${damagedLabels}) — biaya perbaikan Rp ${totalRepairCost.toLocaleString('id-ID')}${overdueNote}.`,
     totalAmount:
       booking.subtotal +
       booking.deliveryFee +
       booking.deposit +
       extraFineAmount,
+    ...(booking.logisticsType === 'delivery'
+      ? {
+          courierStatus: 'returned' as const,
+          'courierTimestamps.returned': booking.courierTimestamps?.returned ?? returnedTs,
+        }
+      : {}),
   });
 
   await syncAvailabilitySlotStatus(
@@ -475,5 +513,166 @@ export async function submitDamageReportOp(
     remainingDepositRefund,
     extraFineAmount,
   };
+}
+
+export function getAllowedRollbackTargets(booking: Booking): BookingStatus[] {
+  const verifiedAmount = getBookingPaymentSummary(booking).verifiedAmount;
+  switch (booking.bookingStatus) {
+    case 'completed':
+      return ['active_rent', 'confirmed'];
+    case 'cancelled':
+      return verifiedAmount > 0 ? ['confirmed', 'pending_payment'] : ['pending_payment'];
+    case 'overdue':
+      return ['active_rent', 'confirmed'];
+    case 'active_rent':
+      return ['confirmed'];
+    case 'confirmed':
+      return ['pending_payment'];
+    case 'pending_payment':
+    case 'waiting_verification':
+    default:
+      return [];
+  }
+}
+
+export async function rollbackBookingStatusOp(
+  booking: Booking,
+  params: {
+    targetStatus: BookingStatus;
+    cleanupSettlementTransactions: boolean;
+    targetCourierStatus?: CourierStatus;
+    reason?: string;
+  },
+  _superadminUid: string
+): Promise<{ removedTransactions: number; removedDamageReports: number }> {
+  if (!db) throw new Error('Firestore not initialized');
+  const allowed = getAllowedRollbackTargets(booking);
+  if (!allowed.includes(params.targetStatus)) {
+    throw new Error(
+      `Rollback dari "${booking.bookingStatus}" ke "${params.targetStatus}" tidak diperbolehkan.`
+    );
+  }
+
+  const fromStatus = booking.bookingStatus;
+  if (fromStatus === 'completed' || fromStatus === 'cancelled') {
+    await reacquireBookingLocks(booking, params.targetStatus);
+  } else {
+    await syncAvailabilitySlotStatus(booking.id, params.targetStatus);
+  }
+
+  let removedTransactions = 0;
+  let removedDamageReports = 0;
+
+  if (params.cleanupSettlementTransactions) {
+    const txSnap = await getDocs(
+      query(collection(db, 'transactions'), where('bookingId', '==', booking.id))
+    );
+    for (const txDoc of txSnap.docs) {
+      const txData = txDoc.data() as Partial<Transaction>;
+      const type = txData.type;
+      const notes = txData.notes ?? '';
+      let shouldDelete = false;
+
+      if (fromStatus === 'completed') {
+        shouldDelete =
+          type === 'deposit_refund' || type === 'damage_fine' || type === 'overdue_fine';
+      } else if (fromStatus === 'cancelled') {
+        shouldDelete =
+          type === 'deposit_refund' ||
+          type === 'operational_expense' ||
+          (type === 'rental_income' && notes.includes('Forfeited deposit on cancelled booking'));
+      } else if (fromStatus === 'overdue') {
+        shouldDelete = type === 'overdue_fine';
+      }
+
+      if (shouldDelete) {
+        await deleteDoc(txDoc.ref);
+        removedTransactions += 1;
+      }
+    }
+
+    if (fromStatus === 'completed' && booking.damageFine > 0) {
+      const dmgSnap = await getDocs(
+        query(collection(db, 'damage_reports'), where('bookingId', '==', booking.id))
+      );
+      for (const dmgDoc of dmgSnap.docs) {
+        await deleteDoc(dmgDoc.ref);
+        removedDamageReports += 1;
+      }
+    }
+  }
+
+  const baseTotal =
+    Math.max(0, Number(booking.subtotal) || 0) +
+    Math.max(0, Number(booking.deliveryFee) || 0) +
+    Math.max(0, Number(booking.deposit) || 0);
+
+  const nextPaymentStatus =
+    (booking.payments ?? []).length > 0
+      ? computeNextPaymentStatus(baseTotal, booking.payments ?? [])
+      : booking.paymentStatus === 'refunded'
+        ? 'paid'
+        : booking.paymentStatus;
+
+  const trimmedReason = params.reason?.trim() ?? '';
+  const patch: UpdateData<DocumentData> = {
+    bookingStatus: params.targetStatus,
+    paymentStatus: nextPaymentStatus,
+    returnNotes: trimmedReason
+      ? `Rollback status (${fromStatus} -> ${params.targetStatus}): ${trimmedReason}`
+      : deleteField(),
+  };
+
+  if (params.cleanupSettlementTransactions) {
+    patch.overdueFine = 0;
+    patch.damageFine = 0;
+    patch.totalAmount = baseTotal;
+    patch.damagedUnitId = deleteField();
+    patch.damagedUnitIds = deleteField();
+  }
+
+  if (fromStatus === 'completed') {
+    patch.returnedAt = deleteField();
+    if (booking.logisticsType === 'delivery') {
+      const nextCourier: CourierStatus =
+        params.targetStatus === 'confirmed'
+          ? 'pending_dispatch'
+          : (params.targetCourierStatus ?? 'pickup_scheduled');
+      patch.courierStatus = nextCourier;
+      patch['courierTimestamps.returned'] = deleteField();
+    }
+  }
+
+  if (fromStatus === 'cancelled') {
+    patch.cancelledAt = deleteField();
+  }
+
+  if (params.targetStatus === 'confirmed' || params.targetStatus === 'pending_payment') {
+    patch.dispatchedAt = deleteField();
+    if (booking.logisticsType === 'delivery') {
+      patch.courierStatus = 'pending_dispatch';
+    }
+  }
+
+  if (params.targetStatus === 'pending_payment') {
+    patch.paidAt = deleteField();
+  }
+
+  await updateDoc(doc(db, 'bookings', booking.id), patch);
+
+  const unitTargetStatus =
+    params.targetStatus === 'active_rent' || params.targetStatus === 'overdue'
+      ? 'rented'
+      : 'available';
+
+  for (const item of booking.items) {
+    await updateDoc(doc(db, 'equipment_units', item.unitId), {
+      status: unitTargetStatus,
+      condition: 'good',
+      lastCheckedAt: Timestamp.now(),
+    });
+  }
+
+  return { removedTransactions, removedDamageReports };
 }
 
