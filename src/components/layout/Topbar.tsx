@@ -23,6 +23,7 @@ const ROUTE_TITLES: Record<string, [string, string]> = {
   '/superadmin/blacklist': ['Members', 'Member'],
   '/superadmin/gmv': ['Tenants & Global GMV', 'Cabang & GMV Global'],
   '/superadmin/settings': ['Platform Settings', 'Pengaturan Platform'],
+  '/superadmin/database': ['Database Management', 'Manajemen Database'],
   '/admin/inventory': ['Inventory & Serial Numbers', 'Inventaris & Nomor Seri'],
   '/admin/bundles': ['Production Kit Bundles', 'Paket Kit Produksi'],
   '/admin/bookings': ['Booking Dispatch & Queue', 'Antrean & Pengelolaan Booking'],

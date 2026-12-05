@@ -26,6 +26,9 @@ const TenantsPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('@/features/superadmin/SettingsPage').then((m) => ({ default: m.SettingsPage }))
 );
+const DatabasePage = lazy(() =>
+  import('@/features/superadmin/DatabasePage').then((m) => ({ default: m.DatabasePage }))
+);
 const InventoryPage = lazy(() =>
   import('@/features/inventory/InventoryPage').then((m) => ({ default: m.InventoryPage }))
 );
@@ -119,6 +122,7 @@ export function App() {
                   element={<Navigate to="/superadmin/tenants" replace />}
                 />
                 <Route path="/superadmin/settings" element={<SettingsPage />} />
+                <Route path="/superadmin/database" element={<DatabasePage />} />
               </Route>
 
               {/* Branch operational routes (Superadmin + Admin + Staff) */}

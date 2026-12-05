@@ -54,7 +54,7 @@ service cloud.firestore {
         isSuperAdmin() ||
         (hasUserDoc() && userDoc().role in ['admin', 'staff'])
       );
-      allow create: if isSignedIn() && request.auth.uid == uid
+      allow create: if isSuperAdmin() || (isSignedIn() && request.auth.uid == uid
                     && request.resource.data.role == 'user'
                     && request.resource.data.membershipTier in ['basic', 'general']
                     && request.resource.data.isBlacklisted == false
@@ -64,7 +64,7 @@ service cloud.firestore {
                     && request.resource.data.phone is string
                     && request.resource.data.phone.size() >= 10
                     && request.resource.data.nik is string
-                    && request.resource.data.nik.size() == 16;
+                    && request.resource.data.nik.size() == 16);
       allow update: if isSuperAdmin() || (
         // Tenant Admin can promote/demote membershipTier only (no role/blacklist changes)
         hasUserDoc() && userDoc().role == 'admin'
@@ -77,6 +77,7 @@ service cloud.firestore {
         && request.resource.data.tenantId == resource.data.tenantId
         && request.resource.data.get('membershipTier', 'basic') == resource.data.get('membershipTier', 'basic')
       );
+      allow delete: if isSuperAdmin();
     }
 
     // EQUIPMENT, UNITS & BUNDLES
@@ -153,11 +154,11 @@ service cloud.firestore {
       allow write: if isSuperAdmin() || isTenantOperator(request.resource.data.tenantId);
     }
 
-    // TRANSACTIONS (Immutable ledger - no updates or deletes)
+    // TRANSACTIONS (Immutable for branch ops; Superadmin may restore/reset)
     match /transactions/{txId} {
       allow read: if isSuperAdmin() || isTenantAdmin(resource.data.tenantId);
       allow create: if isSuperAdmin() || isTenantOperator(request.resource.data.tenantId);
-      allow update, delete: if false;
+      allow update, delete: if isSuperAdmin();
     }
 
     // CHATS
@@ -187,7 +188,7 @@ service cloud.firestore {
         );
         allow create: if isSignedIn() && isChatParticipant();
 
-        allow update: if isSignedIn() && isChatParticipant() && (
+        allow update: if isSuperAdmin() || (isSignedIn() && isChatParticipant() && (
           // Any participant can mark readBy or Delete for Me (deletedFor)
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy']) ||
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletedFor']) ||
@@ -204,7 +205,8 @@ service cloud.firestore {
               'referenceBookingId'
             ])
           )
-        );
+        ));
+        allow delete: if isSuperAdmin();
       }
     }
   }

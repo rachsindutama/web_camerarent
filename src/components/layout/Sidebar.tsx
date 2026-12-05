@@ -11,6 +11,7 @@ import {
   Users,
   Briefcase,
   Settings,
+  Database,
   LayoutGrid,
   type LucideIcon,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { labelEn: 'Tenants & GMV', labelId: 'Cabang & GMV', to: '/superadmin/tenants', icon: Building2 },
       { labelEn: 'Settings', labelId: 'Pengaturan', to: '/superadmin/settings', icon: Settings },
+      { labelEn: 'Database', labelId: 'Database', to: '/superadmin/database', icon: Database },
     ],
   },
   {

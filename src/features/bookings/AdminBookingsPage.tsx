@@ -50,6 +50,7 @@ import { BookingDetailModal } from '@/features/bookings/BookingDetailModal';
 import {
   computeNextPaymentStatus,
   getBookingPaymentSummary,
+  resolveBookingPaymentMethod,
   suggestPaymentStageName,
 } from '@/lib/bookingPayments';
 import { CurrencyText } from '@/components/shared/CurrencyText';
@@ -143,6 +144,7 @@ export function AdminBookingsPage() {
   const [receiptPreview, setReceiptPreview] = useState<{ url: string; label: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const expiredSweepIdsRef = useRef<Set<string>>(new Set());
+  const confirmedSweepIdsRef = useRef<Set<string>>(new Set());
 
   // Pre-rental handover dialog (triggered from Booking Detail Modal)
   const [handoverTarget, setHandoverTarget] = useState<Booking | null>(null);
@@ -161,13 +163,27 @@ export function AdminBookingsPage() {
     >
   >({});
   const [damageIncludeOverdue, setDamageIncludeOverdue] = useState(true);
+  const [damagePaymentMethod, setDamagePaymentMethod] =
+    useState<Transaction['paymentMethod']>('bank_transfer');
   const [damagePhotosText, setDamagePhotosText] = useState('');
   const [savingDamage, setSavingDamage] = useState(false);
+
+  // Overdue fine modal (configurable amount & payment method)
+  const [overdueTarget, setOverdueTarget] = useState<{
+    booking: Booking;
+    fineAmount: number;
+  } | null>(null);
+  const [overdueAmountInput, setOverdueAmountInput] = useState('');
+  const [overdueMethod, setOverdueMethod] =
+    useState<Transaction['paymentMethod']>('bank_transfer');
+  const [savingOverdue, setSavingOverdue] = useState(false);
 
   // Cancel booking with DP/payment refund policy dialog
   const [cancelTarget, setCancelTarget] = useState<Booking | null>(null);
   const [cancelPolicy, setCancelPolicy] = useState<'full_refund' | 'forfeit' | 'custom'>('full_refund');
   const [cancelCustomRefund, setCancelCustomRefund] = useState(0);
+  const [cancelPaymentMethod, setCancelPaymentMethod] =
+    useState<Transaction['paymentMethod']>('bank_transfer');
   const [cancelReason, setCancelReason] = useState('');
   const [savingCancel, setSavingCancel] = useState(false);
 
@@ -275,6 +291,36 @@ export function AdminBookingsPage() {
       }
     );
   }, [bookings, nowMs, queryClient, settings.paymentExpiryHours, tx]);
+
+  useEffect(() => {
+    if (!db) return;
+    const firestore = db;
+    const toAutoConfirm = bookings.filter((b) => {
+      if (confirmedSweepIdsRef.current.has(b.id)) return false;
+      if (b.bookingStatus !== 'pending_payment' && b.bookingStatus !== 'waiting_verification') {
+        return false;
+      }
+      return getBookingPaymentSummary(b).verifiedAmount > 0;
+    });
+    if (toAutoConfirm.length === 0) return;
+
+    toAutoConfirm.forEach((b) => confirmedSweepIdsRef.current.add(b.id));
+    void Promise.all(
+      toAutoConfirm.map(async (b) => {
+        const verifiedTranche = (b.payments ?? []).find((p) => p.status === 'verified');
+        await updateDoc(doc(firestore, 'bookings', b.id), {
+          bookingStatus: 'confirmed',
+          paidAt: b.paidAt ?? verifiedTranche?.verifiedAt ?? Timestamp.now(),
+        });
+        await syncAvailabilitySlotStatus(b.id, 'confirmed');
+      })
+    ).then(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['bookings'] });
+      await queryClient.invalidateQueries({ queryKey: ['availability'] });
+      await queryClient.invalidateQueries({ queryKey: ['logistics'] });
+      await queryClient.invalidateQueries({ queryKey: ['sidebar-badges'] });
+    });
+  }, [bookings, queryClient]);
 
   const isWaitingPaymentVerification = (b: Booking) =>
     b.bookingStatus === 'waiting_verification' ||
@@ -790,46 +836,12 @@ export function AdminBookingsPage() {
     }
   };
 
-  const handleConfirmWithDp = async (booking: Booking) => {
-    if (!db || !userProfile) return;
-    const summary = getBookingPaymentSummary(booking);
-    if (summary.verifiedAmount <= 0) {
-      toast.error(
-        tx(
-          'At least one verified DP payment is required before confirming.',
-          'Minimal satu pembayaran DP harus terverifikasi sebelum konfirmasi.'
-        )
-      );
-      return;
-    }
-
-    setBusyId(booking.id);
-    try {
-      await updateDoc(doc(db, 'bookings', booking.id), {
-        bookingStatus: 'confirmed',
-        paidAt: booking.paidAt ?? Timestamp.now(),
-      });
-      await syncAvailabilitySlotStatus(booking.id, 'confirmed');
-      await invalidateAllBookingQueries();
-      toast.success(
-        tx(
-          `${booking.invoiceNumber} confirmed with verified DP. Remaining balance Rp ${summary.remainingAmount.toLocaleString('id-ID')} due before completion.`,
-          `${booking.invoiceNumber} dikonfirmasi dengan DP terverifikasi. Sisa Rp ${summary.remainingAmount.toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
-        )
-      );
-    } catch (error) {
-      console.error('Confirm DP booking error:', error);
-      toast.error(tx('Failed to confirm booking.', 'Gagal mengonfirmasi booking.'));
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const openCancelDialog = (booking: Booking) => {
     const verified = getBookingPaymentSummary(booking).verifiedAmount;
     setCancelTarget(booking);
     setCancelPolicy('full_refund');
     setCancelCustomRefund(verified);
+    setCancelPaymentMethod(resolveBookingPaymentMethod(booking));
     setCancelReason('');
   };
 
@@ -844,6 +856,7 @@ export function AdminBookingsPage() {
           refundPolicy: cancelPolicy,
           customRefundAmount: cancelCustomRefund,
           reason: cancelReason,
+          paymentMethod: cancelPaymentMethod,
         },
         userProfile.uid
       );
@@ -917,19 +930,34 @@ export function AdminBookingsPage() {
     }
   };
 
-  const handleApplyOverdueFine = async (booking: Booking, fineAmount: number) => {
-    if (!userProfile) return;
-    setBusyId(booking.id);
+  const openOverdueDialog = (booking: Booking, fineAmount: number) => {
+    setOverdueTarget({ booking, fineAmount });
+    setOverdueAmountInput(String(Math.max(0, Math.round(fineAmount))));
+    setOverdueMethod(resolveBookingPaymentMethod(booking));
+  };
+
+  const handleConfirmApplyOverdueFine = async () => {
+    if (!userProfile || !overdueTarget) return;
+    const fineAmount = Math.max(0, Math.round(Number(overdueAmountInput) || 0));
+    setSavingOverdue(true);
+    setBusyId(overdueTarget.booking.id);
     try {
-      await applyOverdueFineOp(booking, fineAmount, userProfile.uid);
+      await applyOverdueFineOp(
+        overdueTarget.booking,
+        fineAmount,
+        userProfile.uid,
+        overdueMethod
+      );
       await invalidateAllBookingQueries();
       toast.success(
         tx('Booking flagged OVERDUE and fine recorded.', 'Booking ditandai OVERDUE dan denda tercatat.')
       );
+      setOverdueTarget(null);
     } catch (error) {
       console.error('Overdue update error:', error);
       toast.error(tx('Failed to apply overdue fine.', 'Gagal menerapkan denda keterlambatan.'));
     } finally {
+      setSavingOverdue(false);
       setBusyId(null);
     }
   };
@@ -984,6 +1012,7 @@ export function AdminBookingsPage() {
     });
     setDamageEntries(initial);
     setDamageIncludeOverdue(true);
+    setDamagePaymentMethod(resolveBookingPaymentMethod(booking));
     setDamagePhotosText('');
   };
 
@@ -1025,6 +1054,7 @@ export function AdminBookingsPage() {
           entries: selectedEntries,
           evidencePhotos,
           includeOverdueFine: damageIncludeOverdue,
+          paymentMethod: damagePaymentMethod,
         },
         userProfile.uid
       );
@@ -1380,16 +1410,6 @@ export function AdminBookingsPage() {
                             <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                             {tx('Verify', 'Verifikasi')}
                           </Button>
-                        ) : canVerify && paySummary.verifiedAmount > 0 ? (
-                          <Button
-                            size="sm"
-                            className="h-7 px-2.5 text-[11px]"
-                            disabled={busyId === b.id}
-                            onClick={() => void handleConfirmWithDp(b)}
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                            {tx('Confirm (DP)', 'Konfirmasi (DP)')}
-                          </Button>
                         ) : null}
                         {canVerify ? (
                           <Button
@@ -1530,6 +1550,13 @@ export function AdminBookingsPage() {
             selectedPaySummary.remainingAmount > 0
         );
         const isConfirmed = selectedBooking?.bookingStatus === 'confirmed';
+        const isReadyForHandover = Boolean(
+          selectedBooking &&
+            (isConfirmed ||
+              (canVerify &&
+                !canVerifySelectedNow &&
+                (selectedPaySummary?.verifiedAmount ?? 0) > 0))
+        );
         const isActiveOrOverdue =
           selectedBooking?.bookingStatus === 'active_rent' ||
           selectedBooking?.bookingStatus === 'overdue';
@@ -1539,7 +1566,11 @@ export function AdminBookingsPage() {
             : null;
 
         const hasActions = Boolean(
-          selectedBooking && (canVerify || canRecordDirectPayment || isConfirmed || isActiveOrOverdue)
+          selectedBooking &&
+            (canVerify ||
+              canRecordDirectPayment ||
+              isReadyForHandover ||
+              isActiveOrOverdue)
         );
 
         return (
@@ -1577,25 +1608,11 @@ export function AdminBookingsPage() {
                           <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                           {tx('Verify & Confirm', 'Verifikasi & Konfirmasi')}
                         </Button>
-                      ) : (selectedPaySummary?.verifiedAmount ?? 0) > 0 ? (
-                        <Button
-                          size="sm"
-                          className="h-8 whitespace-nowrap text-xs"
-                          disabled={busyId === selectedBooking.id}
-                          onClick={() => void handleConfirmWithDp(selectedBooking)}
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          {tx('Confirm (DP)', 'Konfirmasi (DP)')}
-                        </Button>
                       ) : null}
-                      {canRecordDirectPayment ? (
+                      {canRecordDirectPayment && !isReadyForHandover ? (
                         <Button
                           size="sm"
-                          variant={
-                            canVerifySelectedNow || (selectedPaySummary?.verifiedAmount ?? 0) > 0
-                              ? 'outline'
-                              : 'default'
-                          }
+                          variant={canVerifySelectedNow ? 'outline' : 'default'}
                           className="h-8 whitespace-nowrap text-xs"
                           disabled={busyId === selectedBooking.id}
                           onClick={() => openDirectPaymentDialog(selectedBooking)}
@@ -1605,10 +1622,12 @@ export function AdminBookingsPage() {
                         </Button>
                       ) : null}
                     </>
-                  ) : canRecordDirectPayment ? (
+                  ) : null}
+
+                  {canRecordDirectPayment && (isReadyForHandover || !canVerify) ? (
                     <Button
                       size="sm"
-                      variant={isConfirmed ? 'outline' : 'default'}
+                      variant={isReadyForHandover ? 'outline' : 'default'}
                       className="h-8 whitespace-nowrap text-xs"
                       disabled={busyId === selectedBooking.id}
                       onClick={() => openDirectPaymentDialog(selectedBooking)}
@@ -1618,38 +1637,20 @@ export function AdminBookingsPage() {
                     </Button>
                   ) : null}
 
-                  {isConfirmed ? (
-                    <>
-                      {hasUnpaidBase && selectedPaySummary ? (
-                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-amber-200 bg-amber-50 px-2.5 font-mono text-[11px] font-medium text-amber-800">
-                          {tx(
-                            `DP · Due Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
-                            `DP · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
-                          )}
-                        </span>
-                      ) : null}
-                      <Button
-                        size="sm"
-                        className="h-8 whitespace-nowrap text-xs"
-                        disabled={!hasAnyPayment}
-                        onClick={() => openPreRentalHandover(selectedBooking)}
-                      >
-                        <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
-                      </Button>
-                    </>
+                  {isReadyForHandover ? (
+                    <Button
+                      size="sm"
+                      className="h-8 whitespace-nowrap text-xs"
+                      disabled={!hasAnyPayment}
+                      onClick={() => openPreRentalHandover(selectedBooking)}
+                    >
+                      <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
+                    </Button>
                   ) : null}
 
                   {isActiveOrOverdue ? (
                     <>
-                      {hasUnpaidBase && selectedPaySummary ? (
-                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-red-200 bg-red-50 px-2.5 font-mono text-[11px] font-medium text-red-700">
-                          {tx(
-                            `Settlement Due · Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
-                            `Wajib Lunas · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
-                          )}
-                        </span>
-                      ) : null}
                       {overdueCalc?.isOverdue && selectedBooking.bookingStatus !== 'overdue' ? (
                         <Button
                           size="sm"
@@ -1657,7 +1658,7 @@ export function AdminBookingsPage() {
                           className="h-8 whitespace-nowrap border-red-200 bg-white text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                           disabled={busyId === selectedBooking.id}
                           onClick={() =>
-                            void handleApplyOverdueFine(selectedBooking, overdueCalc.estimatedFine)
+                            openOverdueDialog(selectedBooking, overdueCalc.estimatedFine)
                           }
                         >
                           <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1669,6 +1670,14 @@ export function AdminBookingsPage() {
                         variant="ghost"
                         className="h-8 whitespace-nowrap text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                         disabled={busyId === selectedBooking.id || hasUnpaidBase}
+                        title={
+                          hasUnpaidBase
+                            ? tx(
+                                'Settle remaining balance before completing booking',
+                                'Lunasi sisa tagihan terlebih dahulu sebelum menyelesaikan booking'
+                              )
+                            : undefined
+                        }
                         onClick={() => openDamageAssessment(selectedBooking)}
                       >
                         <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1678,6 +1687,14 @@ export function AdminBookingsPage() {
                         size="sm"
                         className="h-8 whitespace-nowrap text-xs"
                         disabled={busyId === selectedBooking.id || hasUnpaidBase}
+                        title={
+                          hasUnpaidBase
+                            ? tx(
+                                'Settle remaining balance before completing booking',
+                                'Lunasi sisa tagihan terlebih dahulu sebelum menyelesaikan booking'
+                              )
+                            : undefined
+                        }
                         onClick={() => void handleCleanReturn(selectedBooking)}
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1969,6 +1986,34 @@ export function AdminBookingsPage() {
                     <div className="space-y-1">
                       <Label>
                         {tx(
+                          'Fine & Refund Settlement Method',
+                          'Metode Pembayaran Denda & Refund'
+                        )}
+                      </Label>
+                      <Select
+                        value={damagePaymentMethod}
+                        onValueChange={(v) =>
+                          setDamagePaymentMethod(v as Transaction['paymentMethod'])
+                        }
+                      >
+                        <SelectTrigger className="h-8 bg-white text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="bank_transfer">
+                            {tx('Bank Transfer', 'Transfer Bank')}
+                          </SelectItem>
+                          <SelectItem value="cash">
+                            {tx('Cash (Counter)', 'Tunai (Loket Cabang)')}
+                          </SelectItem>
+                          <SelectItem value="qris">QRIS</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label>
+                        {tx(
                           'Evidence Photo URLs (one per line, optional)',
                           'URL Foto Bukti Kerusakan (satu per baris, opsional)'
                         )}
@@ -2082,6 +2127,31 @@ export function AdminBookingsPage() {
                             />
                           </div>
                         ) : null}
+
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">
+                            {tx('Refund Method', 'Metode Pengembalian Dana')}
+                          </Label>
+                          <Select
+                            value={cancelPaymentMethod}
+                            onValueChange={(v) =>
+                              setCancelPaymentMethod(v as Transaction['paymentMethod'])
+                            }
+                          >
+                            <SelectTrigger className="h-8 bg-white text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="bank_transfer">
+                                {tx('Bank Transfer', 'Transfer Bank')}
+                              </SelectItem>
+                              <SelectItem value="cash">
+                                {tx('Cash (Counter)', 'Tunai (Loket Cabang)')}
+                              </SelectItem>
+                              <SelectItem value="qris">QRIS</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
                       </div>
                     ) : (
                       <p className="rounded-md border border-zinc-200 bg-zinc-50 p-3 text-zinc-600">
@@ -2163,6 +2233,7 @@ export function AdminBookingsPage() {
                   ];
                   const dp30Amount = Math.round(directPayTarget.totalAmount * 0.3);
                   const halfAmount = Math.round(maxPayable / 2);
+                  const parsedDirectAmount = Math.round(Number(directPayAmount) || 0);
 
                   return (
                     <div className="space-y-4 text-xs">
@@ -2229,9 +2300,20 @@ export function AdminBookingsPage() {
                                 type="button"
                                 onClick={() => {
                                   setDirectPayAmount(String(dp30Amount));
-                                  setDirectPayStage(tx('Payment 1 (DP)', 'Pembayaran 1 (DP)'));
+                                  setDirectPayStage(
+                                    suggestPaymentStageName(
+                                      directPayTarget,
+                                      dp30Amount,
+                                      maxPayable,
+                                      tx
+                                    )
+                                  );
                                 }}
-                                className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 hover:bg-zinc-100"
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                                  parsedDirectAmount === dp30Amount
+                                    ? 'border-zinc-900 bg-zinc-900 text-white'
+                                    : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-900'
+                                }`}
                               >
                                 DP 30%
                               </button>
@@ -2239,8 +2321,22 @@ export function AdminBookingsPage() {
                             {halfAmount > 0 && halfAmount < maxPayable ? (
                               <button
                                 type="button"
-                                onClick={() => setDirectPayAmount(String(halfAmount))}
-                                className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 hover:bg-zinc-100"
+                                onClick={() => {
+                                  setDirectPayAmount(String(halfAmount));
+                                  setDirectPayStage(
+                                    suggestPaymentStageName(
+                                      directPayTarget,
+                                      halfAmount,
+                                      maxPayable,
+                                      tx
+                                    )
+                                  );
+                                }}
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                                  parsedDirectAmount === halfAmount
+                                    ? 'border-zinc-900 bg-zinc-900 text-white'
+                                    : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-900'
+                                }`}
                               >
                                 50%
                               </button>
@@ -2249,9 +2345,20 @@ export function AdminBookingsPage() {
                               type="button"
                               onClick={() => {
                                 setDirectPayAmount(String(maxPayable));
-                                setDirectPayStage(tx('Final Settlement', 'Pelunasan'));
+                                setDirectPayStage(
+                                  suggestPaymentStageName(
+                                    directPayTarget,
+                                    maxPayable,
+                                    maxPayable,
+                                    tx
+                                  )
+                                );
                               }}
-                              className="rounded border border-zinc-900 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-white"
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                                parsedDirectAmount === maxPayable
+                                  ? 'border-zinc-900 bg-zinc-900 text-white'
+                                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-900'
+                              }`}
                             >
                               {tx('Full Remaining', 'Lunas Penuh')}
                             </button>
@@ -2339,6 +2446,77 @@ export function AdminBookingsPage() {
               {savingDirectPay
                 ? tx('Saving...', 'Menyimpan...')
                 : tx('Save & Verify Payment', 'Simpan & Verifikasi')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Overdue Fine Dialog */}
+      <Dialog
+        open={Boolean(overdueTarget)}
+        onOpenChange={(o) => !o && !savingOverdue && setOverdueTarget(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {tx('Apply Overdue Fine', 'Terapkan Denda Keterlambatan')} —{' '}
+              {overdueTarget?.booking.invoiceNumber}
+            </DialogTitle>
+            <DialogDescription>
+              {tx(
+                'Confirm the overdue fine amount and settlement payment method before posting to Cash Flow.',
+                'Konfirmasi nominal denda keterlambatan dan metode pembayarannya sebelum dicatat ke Buku Kas.'
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <div className="space-y-1">
+              <Label>{tx('Overdue Fine Amount (IDR)', 'Nominal Denda Overdue (IDR)')}</Label>
+              <Input
+                type="number"
+                min={0}
+                className="font-mono"
+                value={overdueAmountInput}
+                onChange={(e) => setOverdueAmountInput(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>{tx('Payment Method', 'Metode Pembayaran')}</Label>
+              <Select
+                value={overdueMethod}
+                onValueChange={(v) => setOverdueMethod(v as Transaction['paymentMethod'])}
+              >
+                <SelectTrigger className="h-9 bg-white text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="bank_transfer">
+                    {tx('Bank Transfer', 'Transfer Bank')}
+                  </SelectItem>
+                  <SelectItem value="cash">
+                    {tx('Cash (Counter)', 'Tunai (Loket Cabang)')}
+                  </SelectItem>
+                  <SelectItem value="qris">QRIS</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={savingOverdue}
+              onClick={() => setOverdueTarget(null)}
+            >
+              {tx('Cancel', 'Batal')}
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={savingOverdue}
+              onClick={() => void handleConfirmApplyOverdueFine()}
+            >
+              {savingOverdue
+                ? tx('Saving...', 'Menyimpan...')
+                : tx('Confirm Overdue Fine', 'Simpan Denda Overdue')}
             </Button>
           </DialogFooter>
         </DialogContent>

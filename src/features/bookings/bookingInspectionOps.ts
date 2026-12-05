@@ -1,9 +1,9 @@
 import { addDoc, collection, doc, Timestamp, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { syncAvailabilitySlotStatus } from '@/lib/availability';
-import { getBookingPaymentSummary } from '@/lib/bookingPayments';
+import { getBookingPaymentSummary, resolveBookingPaymentMethod } from '@/lib/bookingPayments';
 import { calculateOverdueFine } from '@/hooks/useOverdueCalc';
-import type { Booking, DamageReport, Tenant } from '@/types/schema';
+import type { Booking, DamageReport, Tenant, Transaction } from '@/types/schema';
 
 export interface DamageReportUnitEntry {
   unitId: string;
@@ -52,9 +52,11 @@ export async function savePreRentalChecklistOp(
 export async function applyOverdueFineOp(
   booking: Booking,
   fineAmount: number,
-  verifiedByUid: string
+  verifiedByUid: string,
+  paymentMethod?: Transaction['paymentMethod']
 ): Promise<void> {
   if (!db) throw new Error('Firestore not initialized');
+  const resolvedMethod = paymentMethod ?? resolveBookingPaymentMethod(booking);
 
   await updateDoc(doc(db, 'bookings', booking.id), {
     bookingStatus: 'overdue',
@@ -71,7 +73,7 @@ export async function applyOverdueFineOp(
       type: 'overdue_fine',
       category: 'revenue',
       amount: fineAmount,
-      paymentMethod: 'cash',
+      paymentMethod: resolvedMethod,
       notes: `Overdue fine assessed for ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
@@ -82,9 +84,11 @@ export async function applyOverdueFineOp(
 export async function completeCleanReturnOp(
   booking: Booking,
   bookingTenant: Tenant,
-  verifiedByUid: string
+  verifiedByUid: string,
+  paymentMethod?: Transaction['paymentMethod']
 ): Promise<{ finalOverdueFine: number; netDepositRefund: number }> {
   if (!db) throw new Error('Firestore not initialized');
+  const resolvedMethod = paymentMethod ?? resolveBookingPaymentMethod(booking);
 
   const summary = getBookingPaymentSummary(booking);
   if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
@@ -141,7 +145,7 @@ export async function completeCleanReturnOp(
       type: 'overdue_fine',
       category: 'revenue',
       amount: newlyAssessedOverdue,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Auto overdue fine on return (${overdueCalc.billableLateHours}h late) for ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
@@ -155,7 +159,7 @@ export async function completeCleanReturnOp(
       type: 'deposit_refund',
       category: 'liability',
       amount: deductedForOverdue,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Deposit applied to overdue fine (${booking.invoiceNumber})`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
@@ -169,7 +173,7 @@ export async function completeCleanReturnOp(
       type: 'deposit_refund',
       category: 'liability',
       amount: netDepositRefund,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes:
         deductedForOverdue > 0
           ? `Remaining deposit refund after overdue deduction (${booking.invoiceNumber})`
@@ -188,10 +192,12 @@ export async function cancelBookingOp(
     refundPolicy: 'full_refund' | 'forfeit' | 'custom';
     customRefundAmount?: number;
     reason?: string;
+    paymentMethod?: Transaction['paymentMethod'];
   },
   verifiedByUid: string
 ): Promise<{ verifiedAmount: number; totalRefunded: number }> {
   if (!db) throw new Error('Firestore not initialized');
+  const resolvedMethod = params.paymentMethod ?? resolveBookingPaymentMethod(booking);
 
   const summary = getBookingPaymentSummary(booking);
   const verifiedAmount = summary.verifiedAmount;
@@ -241,7 +247,7 @@ export async function cancelBookingOp(
       type: 'deposit_refund',
       category: 'liability',
       amount: depositRefunded,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Cancellation deposit refund for ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: nowTs,
@@ -255,7 +261,7 @@ export async function cancelBookingOp(
       type: 'deposit_refund',
       category: 'liability',
       amount: depositForfeited,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Deposit liability cleared (forfeited on cancellation) for ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: nowTs,
@@ -266,7 +272,7 @@ export async function cancelBookingOp(
       type: 'rental_income',
       category: 'revenue',
       amount: depositForfeited,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Forfeited deposit on cancelled booking ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: nowTs,
@@ -280,7 +286,7 @@ export async function cancelBookingOp(
       type: 'operational_expense',
       category: 'expense',
       amount: rentalRefunded,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Cancellation rental refund for ${booking.invoiceNumber}${reasonText}`,
       verifiedBy: verifiedByUid,
       createdAt: nowTs,
@@ -297,6 +303,7 @@ export async function submitDamageReportOp(
     entries: DamageReportUnitEntry[];
     evidencePhotos: string[];
     includeOverdueFine?: boolean;
+    paymentMethod?: Transaction['paymentMethod'];
   },
   verifiedByUid: string
 ): Promise<{
@@ -306,6 +313,7 @@ export async function submitDamageReportOp(
   extraFineAmount: number;
 }> {
   if (!db) throw new Error('Firestore not initialized');
+  const resolvedMethod = params.paymentMethod ?? resolveBookingPaymentMethod(booking);
   if (params.entries.length === 0) {
     throw new Error('Select at least one damaged unit.');
   }
@@ -412,7 +420,7 @@ export async function submitDamageReportOp(
       type: 'overdue_fine',
       category: 'revenue',
       amount: newlyAssessedOverdue,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Overdue fine on damaged return (${overdueCalc.billableLateHours}h late) for ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
@@ -426,7 +434,7 @@ export async function submitDamageReportOp(
       type: 'damage_fine',
       category: 'revenue',
       amount: totalRepairCost,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Damage fine (${normalizedEntries.length} unit) for ${booking.invoiceNumber} — Total Repair Rp ${totalRepairCost}, Extra Rp ${extraFineAmount}`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
@@ -440,7 +448,7 @@ export async function submitDamageReportOp(
       type: 'deposit_refund',
       category: 'liability',
       amount: deductedFromDeposit,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Deposit forfeited to cover damage${finalOverdueFine > 0 ? ' & overdue' : ''} fine (${booking.invoiceNumber})`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
@@ -454,7 +462,7 @@ export async function submitDamageReportOp(
       type: 'deposit_refund',
       category: 'liability',
       amount: remainingDepositRefund,
-      paymentMethod: 'bank_transfer',
+      paymentMethod: resolvedMethod,
       notes: `Partial deposit refund after deduction (${booking.invoiceNumber})`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),

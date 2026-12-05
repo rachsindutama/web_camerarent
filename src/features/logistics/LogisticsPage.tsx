@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '@/lib/firebase';
-import { getBookingPaymentSummary } from '@/lib/bookingPayments';
+import { getBookingPaymentSummary, resolveBookingPaymentMethod } from '@/lib/bookingPayments';
 import { buildGoogleMapsDirectionUrl } from '@/lib/geo';
 import { formatDateTime } from '@/lib/utils';
 import { useAuth } from '@/hooks/useAuth';
@@ -288,7 +288,7 @@ export function LogisticsPage() {
               type: 'overdue_fine',
               category: 'revenue',
               amount: overdue.estimatedFine,
-              paymentMethod: 'bank_transfer',
+              paymentMethod: resolveBookingPaymentMethod(booking),
               notes: `Auto overdue fine on courier return (${overdue.billableLateHours}h late) for ${booking.invoiceNumber}`,
               verifiedBy: userProfile.uid,
               createdAt: now,

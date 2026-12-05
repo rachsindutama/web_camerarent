@@ -1,4 +1,4 @@
-import type { Booking, BookingPayment, PaymentStatus } from '@/types/schema';
+import type { Booking, BookingPayment, PaymentStatus, Transaction } from '@/types/schema';
 
 export interface BookingPaymentSummary {
   payments: BookingPayment[];
@@ -107,6 +107,18 @@ export function getBookingPaymentSummary(booking: Booking): BookingPaymentSummar
     isFullyPaid,
     canUploadMore,
   };
+}
+
+export function resolveBookingPaymentMethod(
+  booking: Booking
+): Transaction['paymentMethod'] {
+  const verified = (booking.payments ?? []).filter((p) => p.status === 'verified');
+  for (let i = verified.length - 1; i >= 0; i -= 1) {
+    if (verified[i]?.paymentMethod) {
+      return verified[i].paymentMethod!;
+    }
+  }
+  return 'bank_transfer';
 }
 
 export function computeNextPaymentStatus(

@@ -11,6 +11,7 @@ import {
   Landmark,
   Plus,
   ReceiptText,
+  Search,
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
@@ -75,6 +76,8 @@ export function FinancePage() {
   const { userProfile } = useAuth();
   const { activeTenantId, activeTenant, isAllTenants, allTenants, tenantById } = useTenant();
   const [categoryTab, setCategoryTab] = useState<'all' | 'revenue' | 'liability' | 'expense'>('all');
+  const [methodFilter, setMethodFilter] = useState<'all' | Transaction['paymentMethod']>('all');
+  const [search, setSearch] = useState('');
   const [expenseOpen, setExpenseOpen] = useState(false);
   const [expenseTenantId, setExpenseTenantId] = useState('');
   const [expenseAmount, setExpenseAmount] = useState(150000);
@@ -136,6 +139,44 @@ export function FinancePage() {
     return map;
   }, [bookings]);
 
+  const methodCounts = useMemo(() => {
+    const counts: Record<Transaction['paymentMethod'], number> = {
+      cash: 0,
+      bank_transfer: 0,
+      qris: 0,
+    };
+    transactions.forEach((t) => {
+      if (t.paymentMethod in counts) {
+        counts[t.paymentMethod] += 1;
+      }
+    });
+    return counts;
+  }, [transactions]);
+
+  const methodScopedTransactions = useMemo(
+    () =>
+      methodFilter === 'all'
+        ? transactions
+        : transactions.filter((t) => t.paymentMethod === methodFilter),
+    [transactions, methodFilter]
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return methodScopedTransactions.filter((t) => {
+      if (categoryTab !== 'all' && t.category !== categoryTab) return false;
+      if (!q) return true;
+      const invoice = t.bookingId ? bookingsById[t.bookingId]?.invoiceNumber?.toLowerCase() ?? '' : '';
+      return (
+        (t.notes ?? '').toLowerCase().includes(q) ||
+        t.type.toLowerCase().includes(q) ||
+        t.paymentMethod.toLowerCase().includes(q) ||
+        (t.bookingId ?? '').toLowerCase().includes(q) ||
+        invoice.includes(q)
+      );
+    });
+  }, [methodScopedTransactions, categoryTab, search, bookingsById]);
+
   if (!isAllTenants && (!activeTenantId || !activeTenant)) {
     return (
       <EmptyState
@@ -149,29 +190,25 @@ export function FinancePage() {
     );
   }
 
-  const totalRevenue = transactions
+  const totalRevenue = methodScopedTransactions
     .filter((t) => t.category === 'revenue')
     .reduce((sum, t) => sum + t.amount, 0);
 
-  const depositIn = transactions
+  const depositIn = methodScopedTransactions
     .filter((t) => t.type === 'deposit_in')
     .reduce((sum, t) => sum + t.amount, 0);
 
-  const depositOut = transactions
+  const depositOut = methodScopedTransactions
     .filter((t) => t.type === 'deposit_refund')
     .reduce((sum, t) => sum + t.amount, 0);
 
   const depositLiabilityHeld = Math.max(0, depositIn - depositOut);
 
-  const totalExpense = transactions
+  const totalExpense = methodScopedTransactions
     .filter((t) => t.category === 'expense')
     .reduce((sum, t) => sum + t.amount, 0);
 
   const netOperatingProfit = totalRevenue - totalExpense;
-
-  const filtered = transactions.filter((t) =>
-    categoryTab === 'all' ? true : t.category === categoryTab
-  );
 
   const effectiveExpenseTenantId = activeTenantId ?? (expenseTenantId || allTenants[0]?.id || '');
 
@@ -241,7 +278,8 @@ export function FinancePage() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `ledger-${activeTenant?.slug ?? 'all-branches'}-${new Date().toISOString().slice(0, 10)}.csv`;
+    const methodSuffix = methodFilter === 'all' ? '' : `-${methodFilter}`;
+    link.download = `ledger-${activeTenant?.slug ?? 'all-branches'}${methodSuffix}-${new Date().toISOString().slice(0, 10)}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -379,35 +417,72 @@ export function FinancePage() {
       {/* Analytics Visuals: Revenue vs Expense & Top Rented Gear */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="lg:col-span-7">
-          <RevenueExpenseChart transactions={transactions} />
+          <RevenueExpenseChart transactions={methodScopedTransactions} />
         </div>
         <div className="lg:col-span-5">
           <TopRentedGearChart bookings={bookings} />
         </div>
       </div>
 
-      <Tabs value={categoryTab} onValueChange={(v) => setCategoryTab(v as typeof categoryTab)}>
-        <TabsList>
-          <TabsTrigger value="all">
-            {tx('All Entries', 'Semua Entri')} ({transactions.length})
-          </TabsTrigger>
-          <TabsTrigger value="revenue">
-            {tx('Revenue', 'Pendapatan')} ({transactions.filter((t) => t.category === 'revenue').length})
-          </TabsTrigger>
-          <TabsTrigger value="liability">
-            {tx('Liability', 'Liabilitas')} ({transactions.filter((t) => t.category === 'liability').length})
-          </TabsTrigger>
-          <TabsTrigger value="expense">
-            {tx('Expenses', 'Pengeluaran')} ({transactions.filter((t) => t.category === 'expense').length})
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
+      <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+        <Tabs value={categoryTab} onValueChange={(v) => setCategoryTab(v as typeof categoryTab)}>
+          <TabsList className="h-auto flex-wrap">
+            <TabsTrigger value="all" className="text-xs">
+              {tx('All Entries', 'Semua Entri')} ({methodScopedTransactions.length})
+            </TabsTrigger>
+            <TabsTrigger value="revenue" className="text-xs">
+              {tx('Revenue', 'Pendapatan')} ({methodScopedTransactions.filter((t) => t.category === 'revenue').length})
+            </TabsTrigger>
+            <TabsTrigger value="liability" className="text-xs">
+              {tx('Liability', 'Liabilitas')} ({methodScopedTransactions.filter((t) => t.category === 'liability').length})
+            </TabsTrigger>
+            <TabsTrigger value="expense" className="text-xs">
+              {tx('Expenses', 'Pengeluaran')} ({methodScopedTransactions.filter((t) => t.category === 'expense').length})
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Tabs
+            value={methodFilter}
+            onValueChange={(v) => setMethodFilter(v as typeof methodFilter)}
+          >
+            <TabsList className="h-auto flex-wrap">
+              <TabsTrigger value="all" className="text-xs">
+                {tx('All Methods', 'Semua Metode')}
+              </TabsTrigger>
+              <TabsTrigger value="cash" className="text-xs">
+                {tx('Cash', 'Tunai')} ({methodCounts.cash})
+              </TabsTrigger>
+              <TabsTrigger value="bank_transfer" className="text-xs">
+                {tx('Transfer', 'Transfer')} ({methodCounts.bank_transfer})
+              </TabsTrigger>
+              <TabsTrigger value="qris" className="text-xs">
+                QRIS ({methodCounts.qris})
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+
+          <div className="relative w-full sm:w-52">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-zinc-400"
+              strokeWidth={1.5}
+            />
+            <Input
+              placeholder={tx('Search invoice, notes...', 'Cari invoice, catatan...')}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="h-8 bg-white pl-8 text-xs"
+            />
+          </div>
+        </div>
+      </div>
 
       {isLoading ? (
         <div className="rounded-md border border-zinc-200 bg-white p-8 text-center font-mono text-xs text-zinc-400">
           {tx('LOADING IMMUTABLE LEDGER...', 'MEMUAT BUKU BESAR...')}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : transactions.length === 0 ? (
         <EmptyState
           icon={ReceiptText}
           title={tx('No ledger entries recorded', 'Belum ada entri buku besar')}
@@ -415,6 +490,29 @@ export function FinancePage() {
             'Entries are automatically written when payments are verified, deposits refunded, fines assessed, or expenses logged.',
             'Entri dicatat otomatis saat pembayaran diverifikasi, deposit dikembalikan, denda diterapkan, atau biaya dicatat.'
           )}
+        />
+      ) : filtered.length === 0 ? (
+        <EmptyState
+          icon={ReceiptText}
+          title={tx('No matching transactions', 'Tidak ada transaksi yang cocok')}
+          description={tx(
+            'Try switching the category or payment method filter, or clearing your search.',
+            'Coba ubah filter kategori atau metode pembayaran, atau hapus kata kunci pencarian.'
+          )}
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setCategoryTab('all');
+                setMethodFilter('all');
+                setSearch('');
+              }}
+            >
+              {tx('Reset Filter', 'Reset Filter')}
+            </Button>
+          }
         />
       ) : (
         <Table>
@@ -458,7 +556,11 @@ export function FinancePage() {
                     </span>
                   </TableCell>
                   <TableCell className="font-mono text-[11px] uppercase text-zinc-600">
-                    {entry.paymentMethod}
+                    {entry.paymentMethod === 'cash'
+                      ? tx('Cash', 'Tunai')
+                      : entry.paymentMethod === 'bank_transfer'
+                        ? tx('Transfer', 'Transfer')
+                        : 'QRIS'}
                   </TableCell>
                   <TableCell className="max-w-[260px] truncate text-xs text-zinc-600">
                     {entry.notes ?? '—'}

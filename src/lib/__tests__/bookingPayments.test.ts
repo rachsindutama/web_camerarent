@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeNextPaymentStatus,
   getBookingPaymentSummary,
+  resolveBookingPaymentMethod,
   suggestPaymentStageName,
 } from '@/lib/bookingPayments';
 import type { Booking, BookingPayment } from '@/types/schema';
@@ -261,6 +262,26 @@ describe('bookingPayments split installment helpers', () => {
     expect(suggestPaymentStageName(withDp, 1_000_000, 1_000_000, tx)).toBe(
       'Final Settlement|Pelunasan'
     );
+  });
+
+  it('resolves booking paymentMethod from latest verified installment and defaults to bank_transfer', () => {
+    expect(resolveBookingPaymentMethod(makeBooking())).toBe('bank_transfer');
+
+    const withCashAndRejectedQris = makeBooking({
+      payments: [
+        makePayment({ id: 'p1', status: 'verified', paymentMethod: 'cash' }),
+        makePayment({ id: 'p2', status: 'rejected', paymentMethod: 'qris' }),
+      ],
+    });
+    expect(resolveBookingPaymentMethod(withCashAndRejectedQris)).toBe('cash');
+
+    const withUpgradedMethod = makeBooking({
+      payments: [
+        makePayment({ id: 'p1', status: 'verified', paymentMethod: 'bank_transfer' }),
+        makePayment({ id: 'p2', status: 'verified', paymentMethod: 'qris' }),
+      ],
+    });
+    expect(resolveBookingPaymentMethod(withUpgradedMethod)).toBe('qris');
   });
 });
 

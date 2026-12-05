@@ -743,6 +743,7 @@ export function MyBookingsPage() {
                 ];
                 const halfAmount = Math.round(maxPayable / 2);
                 const dp30Amount = Math.round(proofTarget.totalAmount * 0.3);
+                const parsedAmount = Math.round(Number(amountInput) || 0);
 
                 return (
                   <div className="space-y-4">
@@ -856,7 +857,11 @@ export function MyBookingsPage() {
                                   suggestPaymentStageName(proofTarget, dp30Amount, maxPayable, tx)
                                 );
                               }}
-                              className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 hover:border-zinc-400 hover:text-zinc-900"
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                                parsedAmount === dp30Amount
+                                  ? 'border-zinc-900 bg-zinc-900 text-white'
+                                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-900'
+                              }`}
                             >
                               DP 30%
                             </button>
@@ -870,7 +875,11 @@ export function MyBookingsPage() {
                                   suggestPaymentStageName(proofTarget, halfAmount, maxPayable, tx)
                                 );
                               }}
-                              className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 hover:border-zinc-400 hover:text-zinc-900"
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                                parsedAmount === halfAmount
+                                  ? 'border-zinc-900 bg-zinc-900 text-white'
+                                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-900'
+                              }`}
                             >
                               50%
                             </button>
@@ -883,7 +892,11 @@ export function MyBookingsPage() {
                                 suggestPaymentStageName(proofTarget, maxPayable, maxPayable, tx)
                               );
                             }}
-                            className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-800 hover:border-zinc-400"
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                              parsedAmount === maxPayable
+                                ? 'border-zinc-900 bg-zinc-900 text-white'
+                                : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400 hover:text-zinc-900'
+                            }`}
                           >
                             {tx('Full Remaining', 'Sisa / Lunas')}
                           </button>
