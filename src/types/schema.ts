@@ -109,8 +109,10 @@ export interface BookingPayment {
   id: string;
   stageName: string;                   // e.g. "Pembayaran 1 (DP)", "Pembayaran 2", "Pelunasan"
   amount: number;                      // IDR transferred for this installment
-  proofUrl: string;                    // Receipt image or URL
+  proofUrl: string;                    // Receipt image or URL (empty for counter cash)
   status: 'waiting_verification' | 'verified' | 'rejected';
+  paymentMethod?: Transaction['paymentMethod'];
+  recordedByAdmin?: boolean;
   uploadedAt: Timestamp;
   verifiedAt?: Timestamp;
   verifiedBy?: string;                 // Admin UID

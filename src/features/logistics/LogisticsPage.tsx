@@ -251,15 +251,11 @@ export function LogisticsPage() {
     }
 
     const paySummary = getBookingPaymentSummary(booking);
-    if (
-      booking.bookingStatus === 'pending_payment' ||
-      booking.bookingStatus === 'waiting_verification' ||
-      !paySummary.isBaseFullyPaid
-    ) {
+    if (paySummary.verifiedAmount <= 0 && !paySummary.isBaseFullyPaid) {
       toast.error(
         tx(
-          `Booking must be paid & confirmed before courier dispatch (remaining Rp ${paySummary.baseRemainingAmount.toLocaleString('id-ID')}).`,
-          `Booking harus lunas & terkonfirmasi sebelum diproses kurir (sisa Rp ${paySummary.baseRemainingAmount.toLocaleString('id-ID')}).`
+          'Booking requires at least a verified DP payment before courier dispatch.',
+          'Booking minimal harus memiliki pembayaran DP terverifikasi sebelum diproses kurir.'
         )
       );
       return;
@@ -376,10 +372,8 @@ export function LogisticsPage() {
             const nextStep = courierSteps[currentIdx + 1];
             const isCompleted = booking.bookingStatus === 'completed';
             const paySummary = getBookingPaymentSummary(booking);
-            const isUnpaidOrUnconfirmed =
-              booking.bookingStatus === 'pending_payment' ||
-              booking.bookingStatus === 'waiting_verification' ||
-              !paySummary.isBaseFullyPaid;
+            const isZeroPaid = paySummary.verifiedAmount <= 0 && !paySummary.isBaseFullyPaid;
+            const hasRemainingBalance = !isZeroPaid && !paySummary.isBaseFullyPaid && !isCompleted;
             const activeSelectedId =
               selectedCourierByBooking[booking.id] ?? booking.courierId ?? '';
             const bookingTenant = tenantById[booking.tenantId] ?? activeTenant;
@@ -409,6 +403,14 @@ export function LogisticsPage() {
                         {booking.invoiceNumber}
                       </CardTitle>
                       <StatusBadge status={booking.bookingStatus} />
+                      {hasRemainingBalance ? (
+                        <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-800">
+                          {tx(
+                            `Balance Due Rp ${paySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
+                            `Sisa COD/Pelunasan Rp ${paySummary.baseRemainingAmount.toLocaleString('id-ID')}`
+                          )}
+                        </span>
+                      ) : null}
                       {booking.membershipTier === 'premium' ? (
                         <MembershipBadge tier="premium" />
                       ) : null}
@@ -559,9 +561,9 @@ export function LogisticsPage() {
                           <Check className="h-3 w-3" strokeWidth={2} />
                           {tx('Completed', 'Selesai')}
                         </span>
-                      ) : isUnpaidOrUnconfirmed ? (
+                      ) : isZeroPaid ? (
                         <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2.5 py-1 font-mono text-[10.5px] font-medium text-amber-800">
-                          {tx('Awaiting Payment', 'Menunggu Pelunasan')}
+                          {tx('Awaiting DP', 'Belum Bayar DP')}
                         </span>
                       ) : nextStep ? (
                         <Button
@@ -591,7 +593,7 @@ export function LogisticsPage() {
                         <button
                           key={step.key}
                           type="button"
-                          disabled={isCompleted || isUnpaidOrUnconfirmed}
+                          disabled={isCompleted || isZeroPaid}
                           onClick={() => void handleAdvanceStatus(booking, step.key)}
                           className="group text-left disabled:cursor-not-allowed"
                         >

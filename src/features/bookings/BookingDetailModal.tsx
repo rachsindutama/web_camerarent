@@ -804,37 +804,57 @@ export function BookingDetailModal({
                                     className="font-semibold text-zinc-800"
                                   />{' '}
                                   · {formatDateTime(tranche.uploadedAt)}
+                                  {tranche.paymentMethod ? (
+                                    <span className="ml-1.5 rounded border border-zinc-200 bg-zinc-50 px-1 py-0.5 text-[9px] uppercase text-zinc-600">
+                                      {tranche.paymentMethod === 'cash'
+                                        ? tx('Cash', 'Tunai')
+                                        : tranche.paymentMethod === 'qris'
+                                          ? 'QRIS'
+                                          : tx('Transfer', 'Transfer')}
+                                    </span>
+                                  ) : null}
+                                  {tranche.recordedByAdmin ? (
+                                    <span className="ml-1 rounded border border-zinc-200 bg-zinc-100 px-1 py-0.5 text-[9px] uppercase text-zinc-700">
+                                      Admin
+                                    </span>
+                                  ) : null}
                                 </p>
                                 {tranche.status === 'rejected' && tranche.notes ? (
                                   <p className="mt-0.5 text-[10.5px] font-medium text-red-700">
                                     {tx('Reason:', 'Alasan:')} {tranche.notes}
                                   </p>
+                                ) : tranche.notes ? (
+                                  <p className="mt-0.5 text-[10.5px] text-zinc-500">
+                                    {tranche.notes}
+                                  </p>
                                 ) : null}
                               </div>
 
                               <div className="flex items-center gap-1">
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-6 px-2 text-[10px]"
-                                  onClick={() =>
-                                    setPreviewState({
-                                      open: true,
-                                      title: `${tranche.stageName} — ${booking.invoiceNumber}`,
-                                      images: [
-                                        {
-                                          url: tranche.proofUrl,
-                                          label: `${tranche.stageName} · Rp ${tranche.amount.toLocaleString('id-ID')}`,
-                                        },
-                                      ],
-                                      index: 0,
-                                    })
-                                  }
-                                >
-                                  <Eye className="h-3 w-3" strokeWidth={1.5} />
-                                  {tx('Proof', 'Bukti')}
-                                </Button>
+                                {tranche.proofUrl ? (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-6 px-2 text-[10px]"
+                                    onClick={() =>
+                                      setPreviewState({
+                                        open: true,
+                                        title: `${tranche.stageName} — ${booking.invoiceNumber}`,
+                                        images: [
+                                          {
+                                            url: tranche.proofUrl,
+                                            label: `${tranche.stageName} · Rp ${tranche.amount.toLocaleString('id-ID')}`,
+                                          },
+                                        ],
+                                        index: 0,
+                                      })
+                                    }
+                                  >
+                                    <Eye className="h-3 w-3" strokeWidth={1.5} />
+                                    {tx('Proof', 'Bukti')}
+                                  </Button>
+                                ) : null}
                                 {tranche.status === 'waiting_verification' &&
                                 onVerifyInstallment ? (
                                   <Button

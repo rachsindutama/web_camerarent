@@ -10,8 +10,10 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   AlertTriangle,
+  Banknote,
   CalendarClock,
   CheckCircle2,
   ChevronLeft,
@@ -27,7 +29,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { db } from '@/lib/firebase';
+import { db, storage } from '@/lib/firebase';
 import { syncAvailabilitySlotStatus } from '@/lib/availability';
 import { expireStalePendingBookings, getPaymentExpiryInfo } from '@/lib/bookingExpiry';
 import { generateInvoicePdf } from '@/lib/invoicePdf';
@@ -45,7 +47,11 @@ import {
   type DamageReportUnitEntry,
 } from '@/features/bookings/bookingInspectionOps';
 import { BookingDetailModal } from '@/features/bookings/BookingDetailModal';
-import { computeNextPaymentStatus, getBookingPaymentSummary } from '@/lib/bookingPayments';
+import {
+  computeNextPaymentStatus,
+  getBookingPaymentSummary,
+  suggestPaymentStageName,
+} from '@/lib/bookingPayments';
 import { CurrencyText } from '@/components/shared/CurrencyText';
 import { ImagePreviewModal } from '@/components/shared/ImagePreviewModal';
 import { MembershipBadge } from '@/components/shared/MembershipBadge';
@@ -86,6 +92,7 @@ import type {
   BookingPayment,
   BookingStatus,
   DamageReport,
+  Transaction,
   UserProfile,
 } from '@/types/schema';
 
@@ -171,6 +178,16 @@ export function AdminBookingsPage() {
   } | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [savingReject, setSavingReject] = useState(false);
+
+  // Direct Admin Payment recording modal
+  const [directPayTarget, setDirectPayTarget] = useState<Booking | null>(null);
+  const [directPayStage, setDirectPayStage] = useState('');
+  const [directPayAmount, setDirectPayAmount] = useState('');
+  const [directPayMethod, setDirectPayMethod] = useState<Transaction['paymentMethod']>('cash');
+  const [directPayNotes, setDirectPayNotes] = useState('');
+  const [directPayFile, setDirectPayFile] = useState<File | null>(null);
+  const [directPayProofUrl, setDirectPayProofUrl] = useState('');
+  const [savingDirectPay, setSavingDirectPay] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -359,7 +376,8 @@ export function AdminBookingsPage() {
     prevVerifiedAmount: number,
     newVerifiedAmount: number,
     stageLabel: string,
-    proofUrl?: string
+    proofUrl?: string,
+    paymentMethod: Transaction['paymentMethod'] = 'bank_transfer'
   ) => {
     if (!db || !userProfile) return;
     const rentalPortion = booking.subtotal + booking.deliveryFee;
@@ -381,7 +399,7 @@ export function AdminBookingsPage() {
         type: 'rental_income',
         category: 'revenue',
         amount: deltaRental,
-        paymentMethod: 'bank_transfer',
+        paymentMethod,
         ...(proofUrl ? { proofUrl } : {}),
         notes: `${stageLabel} — ${booking.invoiceNumber}`,
         verifiedBy: userProfile.uid,
@@ -396,7 +414,7 @@ export function AdminBookingsPage() {
         type: 'deposit_in',
         category: 'liability',
         amount: deltaDeposit,
-        paymentMethod: 'bank_transfer',
+        paymentMethod,
         ...(proofUrl ? { proofUrl } : {}),
         notes: `${stageLabel} (Deposit) — ${booking.invoiceNumber}`,
         verifiedBy: userProfile.uid,
@@ -425,23 +443,22 @@ export function AdminBookingsPage() {
         .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
       const nextPaymentStatus = computeNextPaymentStatus(booking.totalAmount, nextPayments);
       const isNowPaid = nextPaymentStatus === 'paid';
+      const hasVerifiedPayment = newVerifiedAmount > 0;
+      const shouldConfirm =
+        hasVerifiedPayment &&
+        (booking.bookingStatus === 'pending_payment' ||
+          booking.bookingStatus === 'waiting_verification');
 
       await updateDoc(doc(db, 'bookings', booking.id), {
         payments: nextPayments,
         amountPaid: newVerifiedAmount,
         paymentStatus: nextPaymentStatus,
-        ...(isNowPaid &&
-        (booking.bookingStatus === 'pending_payment' ||
-          booking.bookingStatus === 'waiting_verification')
-          ? { bookingStatus: 'confirmed', paidAt: Timestamp.now() }
+        ...(shouldConfirm
+          ? { bookingStatus: 'confirmed', paidAt: booking.paidAt ?? Timestamp.now() }
           : {}),
       });
 
-      if (
-        isNowPaid &&
-        (booking.bookingStatus === 'pending_payment' ||
-          booking.bookingStatus === 'waiting_verification')
-      ) {
+      if (shouldConfirm) {
         await syncAvailabilitySlotStatus(booking.id, 'confirmed');
       }
 
@@ -461,8 +478,8 @@ export function AdminBookingsPage() {
               `${payment.stageName} terverifikasi — ${booking.invoiceNumber} Lunas & Dikonfirmasi.`
             )
           : tx(
-              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) verified. Remaining Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`,
-              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) terverifikasi. Sisa tagihan Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`
+              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) verified & booking confirmed. Remaining Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due before completion.`,
+              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) terverifikasi & booking dikonfirmasi. Sisa Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
             )
       );
     } catch (error) {
@@ -470,6 +487,137 @@ export function AdminBookingsPage() {
       toast.error(tx('Failed to verify installment.', 'Gagal memverifikasi termin pembayaran.'));
     } finally {
       setBusyPaymentId(null);
+    }
+  };
+
+  const openDirectPaymentDialog = (booking: Booking) => {
+    const summary = getBookingPaymentSummary(booking);
+    const defaultAmount =
+      summary.remainingAmount > 0 ? summary.remainingAmount : booking.totalAmount;
+    setDirectPayTarget(booking);
+    setDirectPayAmount(String(defaultAmount));
+    setDirectPayStage(
+      suggestPaymentStageName(booking, defaultAmount, summary.remainingAmount, tx)
+    );
+    setDirectPayMethod('cash');
+    setDirectPayNotes('');
+    setDirectPayFile(null);
+    setDirectPayProofUrl('');
+  };
+
+  const handleConfirmDirectPayment = async () => {
+    if (!db || !userProfile || !directPayTarget) return;
+    const prevSummary = getBookingPaymentSummary(directPayTarget);
+    const amount = Math.round(Number(directPayAmount) || 0);
+    if (amount <= 0) {
+      toast.error(tx('Enter a valid payment amount.', 'Masukkan nominal pembayaran yang valid.'));
+      return;
+    }
+    if (prevSummary.remainingAmount > 0 && amount > prevSummary.remainingAmount) {
+      toast.error(
+        tx(
+          `Amount exceeds remaining balance (Rp ${prevSummary.remainingAmount.toLocaleString('id-ID')}).`,
+          `Nominal melebihi sisa tagihan (Rp ${prevSummary.remainingAmount.toLocaleString('id-ID')}).`
+        )
+      );
+      return;
+    }
+
+    setSavingDirectPay(true);
+    setBusyId(directPayTarget.id);
+    try {
+      let finalProofUrl = directPayProofUrl.trim();
+      if (directPayFile && storage) {
+        const safeName = directPayFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const storageRef = ref(
+          storage,
+          `payment_proofs/${directPayTarget.id}/${Date.now()}_${safeName}`
+        );
+        await uploadBytes(storageRef, directPayFile);
+        finalProofUrl = await getDownloadURL(storageRef);
+      }
+
+      const nowTs = Timestamp.now();
+      const trimmedNotes = directPayNotes.trim();
+      const stageName =
+        directPayStage.trim() ||
+        suggestPaymentStageName(directPayTarget, amount, prevSummary.remainingAmount, tx);
+
+      const newPayment: BookingPayment = {
+        id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        stageName,
+        amount,
+        proofUrl: finalProofUrl,
+        status: 'verified',
+        paymentMethod: directPayMethod,
+        recordedByAdmin: true,
+        uploadedAt: nowTs,
+        verifiedAt: nowTs,
+        verifiedBy: userProfile.uid,
+        ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+      };
+
+      const nextPayments = [...(directPayTarget.payments ?? []), newPayment];
+      const newVerifiedAmount = nextPayments
+        .filter((p) => p.status === 'verified')
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+      const nextPaymentStatus = computeNextPaymentStatus(
+        directPayTarget.totalAmount,
+        nextPayments
+      );
+      const isNowPaid = nextPaymentStatus === 'paid';
+      const hasVerifiedPayment = newVerifiedAmount > 0;
+      const shouldConfirm =
+        hasVerifiedPayment &&
+        (directPayTarget.bookingStatus === 'pending_payment' ||
+          directPayTarget.bookingStatus === 'waiting_verification');
+
+      await updateDoc(doc(db, 'bookings', directPayTarget.id), {
+        payments: nextPayments,
+        amountPaid: newVerifiedAmount,
+        paymentStatus: nextPaymentStatus,
+        ...(finalProofUrl && !directPayTarget.paymentProofUrl
+          ? { paymentProofUrl: finalProofUrl }
+          : {}),
+        ...(shouldConfirm
+          ? { bookingStatus: 'confirmed', paidAt: directPayTarget.paidAt ?? nowTs }
+          : {}),
+      });
+
+      if (shouldConfirm) {
+        await syncAvailabilitySlotStatus(directPayTarget.id, 'confirmed');
+      }
+
+      await logVerifiedPaymentDelta(
+        directPayTarget,
+        prevSummary.verifiedAmount,
+        newVerifiedAmount,
+        stageName,
+        finalProofUrl || undefined,
+        directPayMethod
+      );
+
+      await invalidateAllBookingQueries();
+      toast.success(
+        isNowPaid
+          ? tx(
+              `${stageName} recorded — ${directPayTarget.invoiceNumber} is now Paid & Confirmed.`,
+              `${stageName} dicatat — ${directPayTarget.invoiceNumber} kini Lunas & Dikonfirmasi.`
+            )
+          : tx(
+              `${stageName} (Rp ${amount.toLocaleString('id-ID')}) recorded${shouldConfirm ? ' & booking confirmed' : ''}. Remaining Rp ${Math.max(0, directPayTarget.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due before completion.`,
+              `${stageName} (Rp ${amount.toLocaleString('id-ID')}) dicatat${shouldConfirm ? ' & booking dikonfirmasi' : ''}. Sisa Rp ${Math.max(0, directPayTarget.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
+            )
+      );
+      setDirectPayTarget(null);
+    } catch (error) {
+      console.error('Direct payment error:', error);
+      toast.error(
+        tx('Failed to record direct payment.', 'Gagal mencatat pembayaran langsung.')
+      );
+    } finally {
+      setSavingDirectPay(false);
+      setBusyId(null);
     }
   };
 
@@ -545,14 +693,15 @@ export function AdminBookingsPage() {
           .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
         const nextPaymentStatus = computeNextPaymentStatus(booking.totalAmount, updatedPayments);
         const isNowPaid = nextPaymentStatus === 'paid';
+        const shouldConfirm = newVerifiedAmount > 0;
 
         await updateDoc(doc(db, 'bookings', booking.id), {
           payments: updatedPayments,
           amountPaid: newVerifiedAmount,
           paymentStatus: nextPaymentStatus,
-          ...(isNowPaid ? { bookingStatus: 'confirmed', paidAt: nowTs } : {}),
+          ...(shouldConfirm ? { bookingStatus: 'confirmed', paidAt: booking.paidAt ?? nowTs } : {}),
         });
-        if (isNowPaid) {
+        if (shouldConfirm) {
           await syncAvailabilitySlotStatus(booking.id, 'confirmed');
         }
 
@@ -572,8 +721,8 @@ export function AdminBookingsPage() {
                 `${booking.invoiceNumber} dikonfirmasi. Pendapatan & Deposit tercatat ke Buku Kas.`
               )
             : tx(
-                `Pending installment verified. Remaining balance: Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`,
-                `Termin menunggu terverifikasi. Sisa tagihan: Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`
+                `DP / installment verified & ${booking.invoiceNumber} confirmed. Remaining balance Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due before completion.`,
+                `DP / termin terverifikasi & ${booking.invoiceNumber} dikonfirmasi. Sisa Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
               )
         );
       } catch (error) {
@@ -636,6 +785,41 @@ export function AdminBookingsPage() {
     } catch (error) {
       console.error('Approve payment error:', error);
       toast.error(tx('Failed to verify payment.', 'Gagal memverifikasi pembayaran.'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmWithDp = async (booking: Booking) => {
+    if (!db || !userProfile) return;
+    const summary = getBookingPaymentSummary(booking);
+    if (summary.verifiedAmount <= 0) {
+      toast.error(
+        tx(
+          'At least one verified DP payment is required before confirming.',
+          'Minimal satu pembayaran DP harus terverifikasi sebelum konfirmasi.'
+        )
+      );
+      return;
+    }
+
+    setBusyId(booking.id);
+    try {
+      await updateDoc(doc(db, 'bookings', booking.id), {
+        bookingStatus: 'confirmed',
+        paidAt: booking.paidAt ?? Timestamp.now(),
+      });
+      await syncAvailabilitySlotStatus(booking.id, 'confirmed');
+      await invalidateAllBookingQueries();
+      toast.success(
+        tx(
+          `${booking.invoiceNumber} confirmed with verified DP. Remaining balance Rp ${summary.remainingAmount.toLocaleString('id-ID')} due before completion.`,
+          `${booking.invoiceNumber} dikonfirmasi dengan DP terverifikasi. Sisa Rp ${summary.remainingAmount.toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
+        )
+      );
+    } catch (error) {
+      console.error('Confirm DP booking error:', error);
+      toast.error(tx('Failed to confirm booking.', 'Gagal mengonfirmasi booking.'));
     } finally {
       setBusyId(null);
     }
@@ -1196,6 +1380,16 @@ export function AdminBookingsPage() {
                             <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                             {tx('Verify', 'Verifikasi')}
                           </Button>
+                        ) : canVerify && paySummary.verifiedAmount > 0 ? (
+                          <Button
+                            size="sm"
+                            className="h-7 px-2.5 text-[11px]"
+                            disabled={busyId === b.id}
+                            onClick={() => void handleConfirmWithDp(b)}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            {tx('Confirm (DP)', 'Konfirmasi (DP)')}
+                          </Button>
                         ) : null}
                         {canVerify ? (
                           <Button
@@ -1207,6 +1401,20 @@ export function AdminBookingsPage() {
                             title={tx('Cancel booking', 'Batalkan booking')}
                           >
                             <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </Button>
+                        ) : null}
+                        {b.bookingStatus !== 'cancelled' &&
+                        b.bookingStatus !== 'completed' &&
+                        paySummary.remainingAmount > 0 ? (
+                          <Button
+                            size="icon"
+                            variant="outline"
+                            className="h-7 w-7"
+                            disabled={busyId === b.id}
+                            onClick={() => openDirectPaymentDialog(b)}
+                            title={tx('Record payment directly', 'Catat pembayaran langsung')}
+                          >
+                            <Banknote className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </Button>
                         ) : null}
                         <Button
@@ -1310,6 +1518,17 @@ export function AdminBookingsPage() {
             ? Boolean(selectedPaySummary?.hasPendingInstallments)
             : selectedBooking?.paymentStatus === 'waiting_verification');
         const hasUnpaidBase = Boolean(selectedPaySummary && !selectedPaySummary.isBaseFullyPaid);
+        const hasAnyPayment = Boolean(
+          selectedPaySummary &&
+            (selectedPaySummary.verifiedAmount > 0 || selectedPaySummary.isBaseFullyPaid)
+        );
+        const canRecordDirectPayment = Boolean(
+          selectedBooking &&
+            selectedPaySummary &&
+            selectedBooking.bookingStatus !== 'cancelled' &&
+            selectedBooking.bookingStatus !== 'completed' &&
+            selectedPaySummary.remainingAmount > 0
+        );
         const isConfirmed = selectedBooking?.bookingStatus === 'confirmed';
         const isActiveOrOverdue =
           selectedBooking?.bookingStatus === 'active_rent' ||
@@ -1319,7 +1538,9 @@ export function AdminBookingsPage() {
             ? calculateOverdueFine(selectedBooking, selectedTenant)
             : null;
 
-        const hasActions = Boolean(selectedBooking && (canVerify || isConfirmed || isActiveOrOverdue));
+        const hasActions = Boolean(
+          selectedBooking && (canVerify || canRecordDirectPayment || isConfirmed || isActiveOrOverdue)
+        );
 
         return (
           <BookingDetailModal
@@ -1356,31 +1577,61 @@ export function AdminBookingsPage() {
                           <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                           {tx('Verify & Confirm', 'Verifikasi & Konfirmasi')}
                         </Button>
-                      ) : selectedPaySummary ? (
-                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-amber-200 bg-amber-50 px-2.5 font-mono text-[11px] font-medium text-amber-800">
-                          {tx(
-                            `Awaiting Balance · Due Rp ${selectedPaySummary.remainingAmount.toLocaleString('id-ID')}`,
-                            `Menunggu Pelunasan · Sisa Rp ${selectedPaySummary.remainingAmount.toLocaleString('id-ID')}`
-                          )}
-                        </span>
+                      ) : (selectedPaySummary?.verifiedAmount ?? 0) > 0 ? (
+                        <Button
+                          size="sm"
+                          className="h-8 whitespace-nowrap text-xs"
+                          disabled={busyId === selectedBooking.id}
+                          onClick={() => void handleConfirmWithDp(selectedBooking)}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          {tx('Confirm (DP)', 'Konfirmasi (DP)')}
+                        </Button>
+                      ) : null}
+                      {canRecordDirectPayment ? (
+                        <Button
+                          size="sm"
+                          variant={
+                            canVerifySelectedNow || (selectedPaySummary?.verifiedAmount ?? 0) > 0
+                              ? 'outline'
+                              : 'default'
+                          }
+                          className="h-8 whitespace-nowrap text-xs"
+                          disabled={busyId === selectedBooking.id}
+                          onClick={() => openDirectPaymentDialog(selectedBooking)}
+                        >
+                          <Banknote className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          {tx('Record Payment', 'Catat Pembayaran')}
+                        </Button>
                       ) : null}
                     </>
+                  ) : canRecordDirectPayment ? (
+                    <Button
+                      size="sm"
+                      variant={isConfirmed ? 'outline' : 'default'}
+                      className="h-8 whitespace-nowrap text-xs"
+                      disabled={busyId === selectedBooking.id}
+                      onClick={() => openDirectPaymentDialog(selectedBooking)}
+                    >
+                      <Banknote className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {tx('Record Payment', 'Catat Pembayaran')}
+                    </Button>
                   ) : null}
 
                   {isConfirmed ? (
                     <>
                       {hasUnpaidBase && selectedPaySummary ? (
-                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-red-200 bg-red-50 px-2.5 font-mono text-[11px] font-medium text-red-700">
+                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-amber-200 bg-amber-50 px-2.5 font-mono text-[11px] font-medium text-amber-800">
                           {tx(
-                            `Unpaid Balance · Due Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
-                            `Belum Lunas · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
+                            `DP · Due Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
+                            `DP · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
                           )}
                         </span>
                       ) : null}
                       <Button
                         size="sm"
                         className="h-8 whitespace-nowrap text-xs"
-                        disabled={hasUnpaidBase}
+                        disabled={!hasAnyPayment}
                         onClick={() => openPreRentalHandover(selectedBooking)}
                       >
                         <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1394,8 +1645,8 @@ export function AdminBookingsPage() {
                       {hasUnpaidBase && selectedPaySummary ? (
                         <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-red-200 bg-red-50 px-2.5 font-mono text-[11px] font-medium text-red-700">
                           {tx(
-                            `Unpaid Balance · Due Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
-                            `Belum Lunas · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
+                            `Settlement Due · Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
+                            `Wajib Lunas · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
                           )}
                         </span>
                       ) : null}
@@ -1873,6 +2124,221 @@ export function AdminBookingsPage() {
               {savingCancel
                 ? tx('Cancelling...', 'Membatalkan...')
                 : tx('Confirm Cancellation', 'Konfirmasi Pembatalan')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Direct Admin Payment Recording Dialog */}
+      <Dialog
+        open={Boolean(directPayTarget)}
+        onOpenChange={(o) => !o && !savingDirectPay && setDirectPayTarget(null)}
+      >
+        <DialogContent className="flex max-h-[88vh] max-w-lg flex-col gap-0 overflow-hidden p-0">
+          <DialogHeader className="shrink-0 border-b border-zinc-200 px-6 py-4 pr-12">
+            <DialogTitle>
+              {tx('Record Customer Payment', 'Catat Pembayaran Penyewa')} —{' '}
+              {directPayTarget?.invoiceNumber}
+            </DialogTitle>
+            <DialogDescription>
+              {tx(
+                'Directly record cash, bank transfer, or QRIS installments verified by Admin/Superadmin and sync with Cash Flow.',
+                'Catat pembayaran tunai, transfer bank, atau QRIS secara langsung oleh Admin/Superadmin dan sinkronkan ke Buku Kas.'
+              )}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex-1 overflow-y-auto px-6 py-4">
+            {directPayTarget
+              ? (() => {
+                  const targetSummary = getBookingPaymentSummary(directPayTarget);
+                  const maxPayable =
+                    targetSummary.remainingAmount > 0
+                      ? targetSummary.remainingAmount
+                      : directPayTarget.totalAmount;
+                  const stagePresets = [
+                    tx('Payment 1 (DP)', 'Pembayaran 1 (DP)'),
+                    tx('Payment 2', 'Pembayaran 2'),
+                    tx('Final Settlement', 'Pelunasan'),
+                  ];
+                  const dp30Amount = Math.round(directPayTarget.totalAmount * 0.3);
+                  const halfAmount = Math.round(maxPayable / 2);
+
+                  return (
+                    <div className="space-y-4 text-xs">
+                      <div className="grid grid-cols-3 gap-2 rounded-md border border-zinc-200 bg-zinc-50 p-3 font-mono">
+                        <div>
+                          <p className="text-[10px] uppercase text-zinc-400">
+                            {tx('Total Bill', 'Total Tagihan')}
+                          </p>
+                          <p className="mt-0.5 font-semibold text-zinc-950">
+                            <CurrencyText amount={directPayTarget.totalAmount} />
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] uppercase text-zinc-400">
+                            {tx('Verified', 'Terverifikasi')}
+                          </p>
+                          <p className="mt-0.5 font-semibold text-emerald-700">
+                            <CurrencyText amount={targetSummary.verifiedAmount} />
+                          </p>
+                        </div>
+                        <div className="text-right">
+                          <p className="text-[10px] uppercase text-zinc-400">
+                            {tx('Remaining', 'Sisa Tagihan')}
+                          </p>
+                          <p className="mt-0.5 font-semibold text-amber-700">
+                            <CurrencyText amount={maxPayable} />
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label>{tx('Payment Stage / Label', 'Tahap / Label Pembayaran')}</Label>
+                        <Input
+                          value={directPayStage}
+                          onChange={(e) => setDirectPayStage(e.target.value)}
+                          placeholder={tx('e.g. Final Settlement', 'Misal: Pelunasan')}
+                        />
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {stagePresets.map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setDirectPayStage(preset)}
+                              className={`rounded border px-2 py-0.5 text-[10.5px] transition-colors ${
+                                directPayStage === preset
+                                  ? 'border-zinc-900 bg-zinc-900 text-white'
+                                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-400'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <Label>{tx('Amount Received (IDR)', 'Nominal Diterima (IDR)')}</Label>
+                          <div className="flex items-center gap-1">
+                            {targetSummary.verifiedAmount === 0 &&
+                            dp30Amount > 0 &&
+                            dp30Amount < maxPayable ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDirectPayAmount(String(dp30Amount));
+                                  setDirectPayStage(tx('Payment 1 (DP)', 'Pembayaran 1 (DP)'));
+                                }}
+                                className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 hover:bg-zinc-100"
+                              >
+                                DP 30%
+                              </button>
+                            ) : null}
+                            {halfAmount > 0 && halfAmount < maxPayable ? (
+                              <button
+                                type="button"
+                                onClick={() => setDirectPayAmount(String(halfAmount))}
+                                className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 hover:bg-zinc-100"
+                              >
+                                50%
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDirectPayAmount(String(maxPayable));
+                                setDirectPayStage(tx('Final Settlement', 'Pelunasan'));
+                              }}
+                              className="rounded border border-zinc-900 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-white"
+                            >
+                              {tx('Full Remaining', 'Lunas Penuh')}
+                            </button>
+                          </div>
+                        </div>
+                        <Input
+                          type="number"
+                          min={1000}
+                          max={maxPayable}
+                          className="font-mono"
+                          value={directPayAmount}
+                          onChange={(e) => setDirectPayAmount(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label>{tx('Payment Method', 'Metode Pembayaran')}</Label>
+                        <Select
+                          value={directPayMethod}
+                          onValueChange={(v) =>
+                            setDirectPayMethod(v as Transaction['paymentMethod'])
+                          }
+                        >
+                          <SelectTrigger className="h-9 bg-white text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="cash">{tx('Cash (Counter)', 'Tunai (Loket Cabang)')}</SelectItem>
+                            <SelectItem value="bank_transfer">
+                              {tx('Bank Transfer', 'Transfer Bank')}
+                            </SelectItem>
+                            <SelectItem value="qris">QRIS</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label>{tx('Notes (Optional)', 'Catatan Pembayaran (Opsional)')}</Label>
+                        <Input
+                          placeholder={tx(
+                            'e.g. Paid cash directly at Surabaya branch desk',
+                            'Misal: Bayar tunai langsung di kasir cabang Surabaya'
+                          )}
+                          value={directPayNotes}
+                          onChange={(e) => setDirectPayNotes(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label>
+                          {tx(
+                            'Upload Proof Image (Optional)',
+                            'Unggah Foto Bukti / Kwitansi (Opsional)'
+                          )}
+                        </Label>
+                        <Input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => setDirectPayFile(e.target.files?.[0] ?? null)}
+                        />
+                        <Input
+                          placeholder={tx(
+                            'Or paste receipt image URL (optional)',
+                            'Atau tempel URL foto bukti (opsional)'
+                          )}
+                          value={directPayProofUrl}
+                          onChange={(e) => setDirectPayProofUrl(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()
+              : null}
+          </div>
+
+          <DialogFooter className="shrink-0 border-t border-zinc-200 px-6 py-3">
+            <Button
+              variant="outline"
+              disabled={savingDirectPay}
+              onClick={() => setDirectPayTarget(null)}
+            >
+              {tx('Cancel', 'Batal')}
+            </Button>
+            <Button disabled={savingDirectPay} onClick={() => void handleConfirmDirectPayment()}>
+              {savingDirectPay
+                ? tx('Saving...', 'Menyimpan...')
+                : tx('Save & Verify Payment', 'Simpan & Verifikasi')}
             </Button>
           </DialogFooter>
         </DialogContent>

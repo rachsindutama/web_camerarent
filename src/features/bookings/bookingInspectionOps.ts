@@ -20,9 +20,9 @@ export async function savePreRentalChecklistOp(
 
   if (params.dispatchActiveRent) {
     const summary = getBookingPaymentSummary(booking);
-    if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
+    if (summary.verifiedAmount <= 0 && !summary.isBaseFullyPaid) {
       throw new Error(
-        `Tidak dapat menyerahkan unit: sisa tagihan Rp ${summary.baseRemainingAmount.toLocaleString('id-ID')} belum lunas.`
+        'Tidak dapat menyerahkan unit: belum ada pembayaran (DP/lunas) yang terverifikasi.'
       );
     }
   }
