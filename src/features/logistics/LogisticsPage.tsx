@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '@/lib/firebase';
+import { getBookingPaymentSummary } from '@/lib/bookingPayments';
 import { buildGoogleMapsDirectionUrl } from '@/lib/geo';
 import { formatDateTime } from '@/lib/utils';
 import { useAuth } from '@/hooks/useAuth';
@@ -249,6 +250,21 @@ export function LogisticsPage() {
       return;
     }
 
+    const paySummary = getBookingPaymentSummary(booking);
+    if (
+      booking.bookingStatus === 'pending_payment' ||
+      booking.bookingStatus === 'waiting_verification' ||
+      !paySummary.isBaseFullyPaid
+    ) {
+      toast.error(
+        tx(
+          `Booking must be paid & confirmed before courier dispatch (remaining Rp ${paySummary.baseRemainingAmount.toLocaleString('id-ID')}).`,
+          `Booking harus lunas & terkonfirmasi sebelum diproses kurir (sisa Rp ${paySummary.baseRemainingAmount.toLocaleString('id-ID')}).`
+        )
+      );
+      return;
+    }
+
     try {
       const nowDate = new Date();
       const now = Timestamp.fromDate(nowDate);
@@ -359,6 +375,11 @@ export function LogisticsPage() {
             const currentIdx = courierSteps.findIndex((s) => s.key === currentStatus);
             const nextStep = courierSteps[currentIdx + 1];
             const isCompleted = booking.bookingStatus === 'completed';
+            const paySummary = getBookingPaymentSummary(booking);
+            const isUnpaidOrUnconfirmed =
+              booking.bookingStatus === 'pending_payment' ||
+              booking.bookingStatus === 'waiting_verification' ||
+              !paySummary.isBaseFullyPaid;
             const activeSelectedId =
               selectedCourierByBooking[booking.id] ?? booking.courierId ?? '';
             const bookingTenant = tenantById[booking.tenantId] ?? activeTenant;
@@ -533,7 +554,16 @@ export function LogisticsPage() {
                         </div>
                       )}
 
-                      {nextStep && !isCompleted ? (
+                      {isCompleted ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-mono text-[10.5px] font-medium text-emerald-700">
+                          <Check className="h-3 w-3" strokeWidth={2} />
+                          {tx('Completed', 'Selesai')}
+                        </span>
+                      ) : isUnpaidOrUnconfirmed ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2.5 py-1 font-mono text-[10.5px] font-medium text-amber-800">
+                          {tx('Awaiting Payment', 'Menunggu Pelunasan')}
+                        </span>
+                      ) : nextStep ? (
                         <Button
                           size="sm"
                           className="h-8 px-3 text-xs"
@@ -561,7 +591,7 @@ export function LogisticsPage() {
                         <button
                           key={step.key}
                           type="button"
-                          disabled={isCompleted}
+                          disabled={isCompleted || isUnpaidOrUnconfirmed}
                           onClick={() => void handleAdvanceStatus(booking, step.key)}
                           className="group text-left disabled:cursor-not-allowed"
                         >

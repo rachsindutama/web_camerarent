@@ -164,9 +164,14 @@ export function BookingDetailModal({
                 {booking.invoiceNumber}
               </DialogTitle>
               <StatusBadge status={booking.bookingStatus} />
+              {paymentSummary.hasUnresolvedRejection ? (
+                <StatusBadge status="payment_rejected" />
+              ) : booking.paymentStatus === 'partial_paid' ? (
+                <StatusBadge status="partial_paid" />
+              ) : null}
               {booking.membershipTier ? <MembershipBadge tier={booking.membershipTier} /> : null}
               <span className="rounded border border-zinc-200 bg-white px-2 py-0.5 font-mono text-[10px] font-medium uppercase text-zinc-600">
-                PAY: {booking.paymentStatus}
+                PAY: {paymentSummary.hasUnresolvedRejection ? 'REJECTED' : booking.paymentStatus}
               </span>
             </div>
             <DialogDescription className="mt-1 font-mono text-[11px] text-zinc-500">
@@ -800,6 +805,11 @@ export function BookingDetailModal({
                                   />{' '}
                                   · {formatDateTime(tranche.uploadedAt)}
                                 </p>
+                                {tranche.status === 'rejected' && tranche.notes ? (
+                                  <p className="mt-0.5 text-[10.5px] font-medium text-red-700">
+                                    {tx('Reason:', 'Alasan:')} {tranche.notes}
+                                  </p>
+                                ) : null}
                               </div>
 
                               <div className="flex items-center gap-1">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   collection,
@@ -17,6 +17,7 @@ import {
   Clock,
   Eye,
   FileDown,
+  Search,
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -46,6 +47,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Dialog,
   DialogContent,
@@ -54,7 +56,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import type { Booking, BookingPayment } from '@/types/schema';
+import type { Booking, BookingPayment, BookingStatus, Tenant } from '@/types/schema';
+
+type RenterTabFilter = 'all' | BookingStatus | 'payment_rejected';
 
 export function MyBookingsPage() {
   const queryClient = useQueryClient();
@@ -72,6 +76,8 @@ export function MyBookingsPage() {
   const [stageNameInput, setStageNameInput] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<RenterTabFilter>('all');
+  const [search, setSearch] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const expiredSweepIdsRef = useRef<Set<string>>(new Set());
 
@@ -123,6 +129,78 @@ export function MyBookingsPage() {
       }
     );
   }, [bookings, nowMs, queryClient, settings.paymentExpiryHours, tx]);
+
+  const tenantById = useMemo(() => {
+    const map: Record<string, Tenant> = {};
+    allTenants.forEach((t) => {
+      map[t.id] = t;
+    });
+    return map;
+  }, [allTenants]);
+
+  const classifyBooking = (b: Booking) => {
+    const isVerifying =
+      b.bookingStatus === 'waiting_verification' ||
+      (b.bookingStatus === 'pending_payment' && b.paymentStatus === 'waiting_verification');
+    const isRejected =
+      b.bookingStatus !== 'cancelled' &&
+      b.bookingStatus !== 'completed' &&
+      getBookingPaymentSummary(b).hasUnresolvedRejection;
+    return { isVerifying, isRejected };
+  };
+
+  const counts = useMemo(() => {
+    const c: Record<Exclude<RenterTabFilter, 'all'>, number> = {
+      pending_payment: 0,
+      waiting_verification: 0,
+      payment_rejected: 0,
+      confirmed: 0,
+      active_rent: 0,
+      overdue: 0,
+      completed: 0,
+      cancelled: 0,
+    };
+    bookings.forEach((b) => {
+      const { isVerifying, isRejected } = classifyBooking(b);
+      if (isVerifying) {
+        c.waiting_verification += 1;
+      } else if (isRejected) {
+        c.payment_rejected += 1;
+      } else if (b.bookingStatus === 'pending_payment') {
+        c.pending_payment += 1;
+      } else if (b.bookingStatus in c) {
+        c[b.bookingStatus] += 1;
+      }
+    });
+    return c;
+  }, [bookings]);
+
+  const filteredBookings = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return bookings.filter((b) => {
+      const { isVerifying, isRejected } = classifyBooking(b);
+      if (statusFilter === 'waiting_verification') {
+        if (!isVerifying) return false;
+      } else if (statusFilter === 'payment_rejected') {
+        if (!isRejected) return false;
+      } else if (statusFilter === 'pending_payment') {
+        if (b.bookingStatus !== 'pending_payment' || isVerifying || isRejected) return false;
+      } else if (statusFilter !== 'all' && b.bookingStatus !== statusFilter) {
+        return false;
+      }
+
+      if (!q) return true;
+      const branchName = tenantById[b.tenantId]?.name?.toLowerCase() ?? '';
+      return (
+        b.invoiceNumber.toLowerCase().includes(q) ||
+        branchName.includes(q) ||
+        b.items.some(
+          (i) =>
+            i.equipmentName.toLowerCase().includes(q) || i.serialNumber.toLowerCase().includes(q)
+        )
+      );
+    });
+  }, [bookings, statusFilter, search, tenantById]);
 
   const openUploadPaymentModal = (booking: Booking) => {
     const summary = getBookingPaymentSummary(booking);
@@ -259,18 +337,81 @@ export function MyBookingsPage() {
   };
 
   return (
-    <div className="space-y-5">
-      <div className="border-b border-zinc-200 pb-4">
-        <h2 className="text-base font-semibold tracking-tight text-zinc-950">
-          {tx('My Bookings & Invoices', 'Pesanan & Invoice Saya')}
-        </h2>
-        <p className="mt-0.5 text-xs text-zinc-500">
-          {tx(
-            'Track serial-number allocations, submit transfer receipts, confirm pre-rental gear handovers, and download printable A4 invoices.',
-            'Pantau alokasi nomor seri, unggah bukti transfer, konfirmasi serah terima alat, dan unduh invoice PDF A4.'
-          )}
-        </p>
+    <div className="space-y-4">
+      <div className="flex flex-col gap-3 border-b border-zinc-200 pb-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 className="text-base font-semibold tracking-tight text-zinc-950">
+            {tx('My Bookings & Invoices', 'Pesanan & Invoice Saya')}
+          </h2>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            {tx(
+              'Track serial-number allocations, submit transfer receipts, confirm pre-rental gear handovers, and download printable A4 invoices.',
+              'Pantau alokasi nomor seri, unggah bukti transfer, konfirmasi serah terima alat, dan unduh invoice PDF A4.'
+            )}
+          </p>
+        </div>
+
+        <div className="relative w-full sm:w-64">
+          <Search
+            className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-zinc-400"
+            strokeWidth={1.5}
+          />
+          <Input
+            placeholder={tx('Search invoice, branch, gear, SN...', 'Cari invoice, cabang, alat, SN...')}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="h-8 bg-white pl-8 text-xs"
+          />
+        </div>
       </div>
+
+      {!isLoading && bookings.length > 0 ? (
+        <Tabs value={statusFilter} onValueChange={(v) => setStatusFilter(v as RenterTabFilter)}>
+          <TabsList className="h-auto flex-wrap">
+            <TabsTrigger value="all" className="text-xs">
+              {tx('All', 'Semua')} ({bookings.length})
+            </TabsTrigger>
+            <TabsTrigger value="pending_payment" className="text-xs">
+              {tx('Pending', 'Menunggu')} ({counts.pending_payment})
+            </TabsTrigger>
+            <TabsTrigger value="waiting_verification" className="text-xs">
+              {tx('Verify', 'Verifikasi')} ({counts.waiting_verification})
+            </TabsTrigger>
+            <TabsTrigger
+              value="payment_rejected"
+              className={
+                counts.payment_rejected > 0
+                  ? 'text-xs text-red-700 data-[state=active]:text-red-700'
+                  : 'text-xs'
+              }
+            >
+              {tx('Rejected', 'Ditolak')} ({counts.payment_rejected})
+            </TabsTrigger>
+            <TabsTrigger value="confirmed" className="text-xs">
+              {tx('Confirmed', 'Dikonfirmasi')} ({counts.confirmed})
+            </TabsTrigger>
+            <TabsTrigger value="active_rent" className="text-xs">
+              {tx('Active', 'Aktif')} ({counts.active_rent})
+            </TabsTrigger>
+            <TabsTrigger
+              value="overdue"
+              className={
+                counts.overdue > 0
+                  ? 'text-xs text-red-700 data-[state=active]:text-red-700'
+                  : 'text-xs'
+              }
+            >
+              {tx('Overdue', 'Telat')} ({counts.overdue})
+            </TabsTrigger>
+            <TabsTrigger value="completed" className="text-xs">
+              {tx('Completed', 'Selesai')} ({counts.completed})
+            </TabsTrigger>
+            <TabsTrigger value="cancelled" className="text-xs">
+              {tx('Cancelled', 'Batal')} ({counts.cancelled})
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+      ) : null}
 
       {isLoading ? (
         <div className="rounded-md border border-zinc-200 bg-white p-8 text-center font-mono text-xs text-zinc-400">
@@ -285,10 +426,32 @@ export function MyBookingsPage() {
             'Jelajahi Katalog Gear, pilih tanggal syuting Anda, dan kunci unit fisik.'
           )}
         />
+      ) : filteredBookings.length === 0 ? (
+        <EmptyState
+          icon={CalendarClock}
+          title={tx('No matching bookings', 'Tidak ada pesanan yang cocok')}
+          description={tx(
+            'Try switching the status tab or clearing your search filter.',
+            'Coba ubah tab status atau hapus kata kunci pencarian.'
+          )}
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setStatusFilter('all');
+                setSearch('');
+              }}
+            >
+              {tx('Reset Filter', 'Reset Filter')}
+            </Button>
+          }
+        />
       ) : (
         <div className="space-y-4">
-          {bookings.map((booking) => {
-            const tenant = allTenants.find((t) => t.id === booking.tenantId) ?? null;
+          {filteredBookings.map((booking) => {
+            const tenant = tenantById[booking.tenantId] ?? null;
             const overdue = calculateOverdueFine(booking, tenant);
             const expiry = getPaymentExpiryInfo(booking, settings.paymentExpiryHours, nowMs);
             const paySummary = getBookingPaymentSummary(booking);
@@ -318,14 +481,15 @@ export function MyBookingsPage() {
                       {booking.membershipTier === 'premium' ? (
                         <MembershipBadge tier="premium" />
                       ) : null}
-                      {booking.paymentStatus === 'partial_paid' ? (
-                        <StatusBadge status="partial_paid" />
-                      ) : null}
-                      {booking.paymentStatus === 'waiting_verification' ? (
+                      {paySummary.hasUnresolvedRejection ? (
+                        <StatusBadge status="payment_rejected" />
+                      ) : booking.paymentStatus === 'waiting_verification' ? (
                         <StatusBadge
                           status="waiting_verification"
                           label={tx('Receipt Pending Review', 'Bukti Menunggu Verifikasi')}
                         />
+                      ) : booking.paymentStatus === 'partial_paid' ? (
+                        <StatusBadge status="partial_paid" />
                       ) : null}
                       {expiry.applies ? (
                         <span
@@ -350,9 +514,11 @@ export function MyBookingsPage() {
                           onClick={() => openUploadPaymentModal(booking)}
                         >
                           <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          {paySummary.payments.length > 0
-                            ? tx('Add Payment', 'Tambah Pembayaran')
-                            : tx('Upload Payment Proof', 'Unggah Bukti Bayar')}
+                          {paySummary.hasUnresolvedRejection
+                            ? tx('Re-upload Proof', 'Unggah Ulang Bukti')
+                            : paySummary.payments.length > 0
+                              ? tx('Add Payment', 'Tambah Pembayaran')
+                              : tx('Upload Payment Proof', 'Unggah Bukti Bayar')}
                         </Button>
                       ) : null}
 
@@ -488,6 +654,27 @@ export function MyBookingsPage() {
                       ))}
                     </div>
                   </div>
+
+                  {paySummary.hasUnresolvedRejection && paySummary.latestRejectedPayment ? (
+                    <div className="rounded-md border border-red-200 bg-red-50/70 p-2.5 text-[11px] text-red-900">
+                      <p className="font-semibold">
+                        {tx('Payment proof rejected:', 'Bukti pembayaran ditolak:')}{' '}
+                        {paySummary.latestRejectedPayment.stageName} (
+                        <CurrencyText amount={paySummary.latestRejectedPayment.amount} />)
+                      </p>
+                      {paySummary.latestRejectedPayment.notes ? (
+                        <p className="mt-0.5 text-red-800">
+                          {tx('Reason:', 'Alasan:')} {paySummary.latestRejectedPayment.notes}
+                        </p>
+                      ) : null}
+                      <p className="mt-0.5 text-red-700">
+                        {tx(
+                          'Please upload a valid transfer receipt to continue booking confirmation.',
+                          'Silakan unggah ulang bukti transfer yang valid untuk melanjutkan konfirmasi pesanan.'
+                        )}
+                      </p>
+                    </div>
+                  ) : null}
 
                   {!paySummary.isFullyPaid &&
                   booking.bookingStatus !== 'cancelled' &&
@@ -780,9 +967,11 @@ export function MyBookingsPage() {
                       onClick={() => openUploadPaymentModal(selectedBooking)}
                     >
                       <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      {selectedPaySummary && selectedPaySummary.payments.length > 0
-                        ? tx('Add Payment', 'Tambah Pembayaran')
-                        : tx('Upload Proof', 'Unggah Bukti')}
+                      {selectedPaySummary?.hasUnresolvedRejection
+                        ? tx('Re-upload Proof', 'Unggah Ulang Bukti')
+                        : selectedPaySummary && selectedPaySummary.payments.length > 0
+                          ? tx('Add Payment', 'Tambah Pembayaran')
+                          : tx('Upload Proof', 'Unggah Bukti')}
                     </Button>
                   ) : null}
                   {canConfirm ? (

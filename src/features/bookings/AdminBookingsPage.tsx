@@ -164,6 +164,14 @@ export function AdminBookingsPage() {
   const [cancelReason, setCancelReason] = useState('');
   const [savingCancel, setSavingCancel] = useState(false);
 
+  // Reject payment installment modal (optional reason)
+  const [rejectTarget, setRejectTarget] = useState<{
+    booking: Booking;
+    payment: BookingPayment;
+  } | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [savingReject, setSavingReject] = useState(false);
+
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
@@ -465,12 +473,26 @@ export function AdminBookingsPage() {
     }
   };
 
-  const handleRejectInstallment = async (booking: Booking, payment: BookingPayment) => {
-    if (!db || !userProfile) return;
+  const openRejectInstallmentDialog = (booking: Booking, payment: BookingPayment) => {
+    setRejectTarget({ booking, payment });
+    setRejectReason('');
+  };
+
+  const handleConfirmRejectInstallment = async () => {
+    if (!db || !userProfile || !rejectTarget) return;
+    const { booking, payment } = rejectTarget;
+    const trimmedReason = rejectReason.trim();
+    setSavingReject(true);
     setBusyPaymentId(payment.id);
     try {
       const nextPayments: BookingPayment[] = (booking.payments ?? []).map((p) =>
-        p.id === payment.id ? { ...p, status: 'rejected' } : p
+        p.id === payment.id
+          ? {
+              ...p,
+              status: 'rejected',
+              ...(trimmedReason ? { notes: trimmedReason } : {}),
+            }
+          : p
       );
       const nextPaymentStatus = computeNextPaymentStatus(booking.totalAmount, nextPayments);
       await updateDoc(doc(db, 'bookings', booking.id), {
@@ -484,35 +506,115 @@ export function AdminBookingsPage() {
           `${payment.stageName} ditolak. Penyewa dapat mengunggah ulang.`
         )
       );
+      setRejectTarget(null);
+      setRejectReason('');
     } catch (error) {
       console.error('Reject installment error:', error);
       toast.error(tx('Failed to reject installment.', 'Gagal menolak bukti termin.'));
     } finally {
+      setSavingReject(false);
       setBusyPaymentId(null);
     }
   };
 
   const handleApprovePayment = async (booking: Booking) => {
     if (!db || !userProfile) return;
+    const prevSummary = getBookingPaymentSummary(booking);
+
+    if (booking.payments && booking.payments.length > 0) {
+      if (!prevSummary.hasPendingInstallments && prevSummary.remainingAmount > 0) {
+        toast.error(
+          tx(
+            `Remaining balance Rp ${prevSummary.remainingAmount.toLocaleString('id-ID')} is unpaid. Wait for the renter to upload settlement proof.`,
+            `Sisa tagihan Rp ${prevSummary.remainingAmount.toLocaleString('id-ID')} belum lunas. Tunggu penyewa mengunggah bukti pelunasan.`
+          )
+        );
+        return;
+      }
+
+      setBusyId(booking.id);
+      try {
+        const nowTs = Timestamp.now();
+        const updatedPayments: BookingPayment[] = booking.payments.map((p) =>
+          p.status === 'waiting_verification'
+            ? { ...p, status: 'verified', verifiedAt: nowTs, verifiedBy: userProfile.uid }
+            : p
+        );
+        const newVerifiedAmount = updatedPayments
+          .filter((p) => p.status === 'verified')
+          .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+        const nextPaymentStatus = computeNextPaymentStatus(booking.totalAmount, updatedPayments);
+        const isNowPaid = nextPaymentStatus === 'paid';
+
+        await updateDoc(doc(db, 'bookings', booking.id), {
+          payments: updatedPayments,
+          amountPaid: newVerifiedAmount,
+          paymentStatus: nextPaymentStatus,
+          ...(isNowPaid ? { bookingStatus: 'confirmed', paidAt: nowTs } : {}),
+        });
+        if (isNowPaid) {
+          await syncAvailabilitySlotStatus(booking.id, 'confirmed');
+        }
+
+        await logVerifiedPaymentDelta(
+          booking,
+          prevSummary.verifiedAmount,
+          newVerifiedAmount,
+          isNowPaid ? tx('Full Settlement', 'Pelunasan') : tx('Partial Payment', 'Pembayaran Sebagian'),
+          booking.paymentProofUrl
+        );
+
+        await invalidateAllBookingQueries();
+        toast.success(
+          isNowPaid
+            ? tx(
+                `${booking.invoiceNumber} confirmed. Revenue & Deposit Liability logged.`,
+                `${booking.invoiceNumber} dikonfirmasi. Pendapatan & Deposit tercatat ke Buku Kas.`
+              )
+            : tx(
+                `Pending installment verified. Remaining balance: Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`,
+                `Termin menunggu terverifikasi. Sisa tagihan: Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`
+              )
+        );
+      } catch (error) {
+        console.error('Approve payment error:', error);
+        toast.error(tx('Failed to verify payment.', 'Gagal memverifikasi pembayaran.'));
+      } finally {
+        setBusyId(null);
+      }
+      return;
+    }
+
+    if (booking.paymentStatus !== 'waiting_verification' && !booking.paymentProofUrl) {
+      toast.error(
+        tx(
+          'No payment proof uploaded by renter yet.',
+          'Belum ada bukti pembayaran yang diunggah penyewa.'
+        )
+      );
+      return;
+    }
+
     setBusyId(booking.id);
     try {
-      const prevSummary = getBookingPaymentSummary(booking);
       const nowTs = Timestamp.now();
-      const updatedPayments: BookingPayment[] | undefined =
-        booking.payments && booking.payments.length > 0
-          ? booking.payments.map((p) =>
-              p.status === 'waiting_verification'
-                ? { ...p, status: 'verified', verifiedAt: nowTs, verifiedBy: userProfile.uid }
-                : p
-            )
-          : undefined;
+      const verifiedPayment: BookingPayment = {
+        id: `legacy_${Date.now()}`,
+        stageName: tx('Full Payment', 'Pelunasan'),
+        amount: booking.totalAmount,
+        proofUrl: booking.paymentProofUrl ?? '',
+        status: 'verified',
+        uploadedAt: booking.createdAt,
+        verifiedAt: nowTs,
+        verifiedBy: userProfile.uid,
+      };
 
       await updateDoc(doc(db, 'bookings', booking.id), {
+        payments: [verifiedPayment],
         paymentStatus: 'paid',
         bookingStatus: 'confirmed',
         amountPaid: booking.totalAmount,
         paidAt: nowTs,
-        ...(updatedPayments ? { payments: updatedPayments } : {}),
       });
       await syncAvailabilitySlotStatus(booking.id, 'confirmed');
 
@@ -622,7 +724,9 @@ export function AdminBookingsPage() {
     } catch (error) {
       console.error('Pre-rental handover error:', error);
       toast.error(
-        tx('Failed to update pre-rental checklist.', 'Gagal memperbarui checklist serah terima.')
+        error instanceof Error
+          ? error.message
+          : tx('Failed to update pre-rental checklist.', 'Gagal memperbarui checklist serah terima.')
       );
     } finally {
       setSavingHandover(false);
@@ -670,7 +774,11 @@ export function AdminBookingsPage() {
       );
     } catch (error) {
       console.error('Clean return error:', error);
-      toast.error(tx('Failed to complete clean return.', 'Gagal menyelesaikan pengembalian.'));
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : tx('Failed to complete clean return.', 'Gagal menyelesaikan pengembalian.')
+      );
     } finally {
       setBusyId(null);
     }
@@ -746,7 +854,11 @@ export function AdminBookingsPage() {
       setDamageTarget(null);
     } catch (error) {
       console.error('Damage report error:', error);
-      toast.error(tx('Failed to file damage report.', 'Gagal mencatat laporan kerusakan.'));
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : tx('Failed to file damage report.', 'Gagal mencatat laporan kerusakan.')
+      );
     } finally {
       setSavingDamage(false);
     }
@@ -929,6 +1041,11 @@ export function AdminBookingsPage() {
                   b.bookingStatus === 'pending_payment' ||
                   b.bookingStatus === 'waiting_verification';
                 const paySummary = getBookingPaymentSummary(b);
+                const canVerifyNow =
+                  canVerify &&
+                  (paySummary.payments.length > 0
+                    ? paySummary.hasPendingInstallments
+                    : b.paymentStatus === 'waiting_verification');
                 const expiry = getPaymentExpiryInfo(b, settings.paymentExpiryHours, nowMs);
 
                 return (
@@ -1037,12 +1154,18 @@ export function AdminBookingsPage() {
                     <TableCell className="whitespace-nowrap py-3">
                       <div className="flex flex-col items-start gap-1">
                         <StatusBadge status={b.bookingStatus} />
-                        <span className="font-mono text-[10px] text-zinc-400">
-                          {formatPaymentLabel(b.paymentStatus, tx)}
-                          {b.bookingStatus === 'confirmed' && b.preRentalChecklist?.confirmedByUserAt
-                            ? ` · ${tx('QC OK', 'QC OK')}`
-                            : ''}
-                        </span>
+                        {paySummary.hasUnresolvedRejection ? (
+                          <span className="font-mono text-[10px] font-semibold text-red-600">
+                            {tx('Payment Rejected', 'Pembayaran Ditolak')}
+                          </span>
+                        ) : (
+                          <span className="font-mono text-[10px] text-zinc-400">
+                            {formatPaymentLabel(b.paymentStatus, tx)}
+                            {b.bookingStatus === 'confirmed' && b.preRentalChecklist?.confirmedByUserAt
+                              ? ` · ${tx('QC OK', 'QC OK')}`
+                              : ''}
+                          </span>
+                        )}
                         {expiry.applies ? (
                           <span
                             className={`inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
@@ -1063,28 +1186,28 @@ export function AdminBookingsPage() {
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="inline-flex items-center justify-end gap-1">
+                        {canVerifyNow ? (
+                          <Button
+                            size="sm"
+                            className="h-7 px-2.5 text-[11px]"
+                            disabled={busyId === b.id}
+                            onClick={() => void handleApprovePayment(b)}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            {tx('Verify', 'Verifikasi')}
+                          </Button>
+                        ) : null}
                         {canVerify ? (
-                          <>
-                            <Button
-                              size="sm"
-                              className="h-7 px-2.5 text-[11px]"
-                              disabled={busyId === b.id}
-                              onClick={() => void handleApprovePayment(b)}
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                              {tx('Verify', 'Verifikasi')}
-                            </Button>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-red-600 hover:bg-red-50 hover:text-red-700"
-                              disabled={busyId === b.id}
-                              onClick={() => openCancelDialog(b)}
-                              title={tx('Cancel booking', 'Batalkan booking')}
-                            >
-                              <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
-                            </Button>
-                          </>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-red-600 hover:bg-red-50 hover:text-red-700"
+                            disabled={busyId === b.id}
+                            onClick={() => openCancelDialog(b)}
+                            title={tx('Cancel booking', 'Batalkan booking')}
+                          >
+                            <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </Button>
                         ) : null}
                         <Button
                           variant="outline"
@@ -1175,9 +1298,18 @@ export function AdminBookingsPage() {
         const selectedTenant = selectedBooking
           ? tenantById[selectedBooking.tenantId] ?? activeTenant
           : activeTenant;
+        const selectedPaySummary = selectedBooking
+          ? getBookingPaymentSummary(selectedBooking)
+          : null;
         const canVerify =
           selectedBooking?.bookingStatus === 'pending_payment' ||
           selectedBooking?.bookingStatus === 'waiting_verification';
+        const canVerifySelectedNow =
+          Boolean(canVerify && selectedBooking && selectedPaySummary) &&
+          ((selectedPaySummary?.payments.length ?? 0) > 0
+            ? Boolean(selectedPaySummary?.hasPendingInstallments)
+            : selectedBooking?.paymentStatus === 'waiting_verification');
+        const hasUnpaidBase = Boolean(selectedPaySummary && !selectedPaySummary.isBaseFullyPaid);
         const isConfirmed = selectedBooking?.bookingStatus === 'confirmed';
         const isActiveOrOverdue =
           selectedBooking?.bookingStatus === 'active_rent' ||
@@ -1197,7 +1329,7 @@ export function AdminBookingsPage() {
             tenant={selectedTenant}
             renter={selectedBooking ? rentersById[selectedBooking.userId] ?? null : null}
             onVerifyInstallment={(b, p) => void handleVerifyInstallment(b, p)}
-            onRejectInstallment={(b, p) => void handleRejectInstallment(b, p)}
+            onRejectInstallment={(b, p) => openRejectInstallmentDialog(b, p)}
             busyPaymentId={busyPaymentId}
             footerActions={
               selectedBooking && hasActions ? (
@@ -1214,31 +1346,59 @@ export function AdminBookingsPage() {
                         <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
                         {tx('Cancel', 'Batalkan')}
                       </Button>
-                      <Button
-                        size="sm"
-                        className="h-8 whitespace-nowrap text-xs"
-                        disabled={busyId === selectedBooking.id}
-                        onClick={() => void handleApprovePayment(selectedBooking)}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        {tx('Verify & Confirm', 'Verifikasi & Konfirmasi')}
-                      </Button>
+                      {canVerifySelectedNow ? (
+                        <Button
+                          size="sm"
+                          className="h-8 whitespace-nowrap text-xs"
+                          disabled={busyId === selectedBooking.id}
+                          onClick={() => void handleApprovePayment(selectedBooking)}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          {tx('Verify & Confirm', 'Verifikasi & Konfirmasi')}
+                        </Button>
+                      ) : selectedPaySummary ? (
+                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-amber-200 bg-amber-50 px-2.5 font-mono text-[11px] font-medium text-amber-800">
+                          {tx(
+                            `Awaiting Balance · Due Rp ${selectedPaySummary.remainingAmount.toLocaleString('id-ID')}`,
+                            `Menunggu Pelunasan · Sisa Rp ${selectedPaySummary.remainingAmount.toLocaleString('id-ID')}`
+                          )}
+                        </span>
+                      ) : null}
                     </>
                   ) : null}
 
                   {isConfirmed ? (
-                    <Button
-                      size="sm"
-                      className="h-8 whitespace-nowrap text-xs"
-                      onClick={() => openPreRentalHandover(selectedBooking)}
-                    >
-                      <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
-                    </Button>
+                    <>
+                      {hasUnpaidBase && selectedPaySummary ? (
+                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-red-200 bg-red-50 px-2.5 font-mono text-[11px] font-medium text-red-700">
+                          {tx(
+                            `Unpaid Balance · Due Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
+                            `Belum Lunas · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
+                          )}
+                        </span>
+                      ) : null}
+                      <Button
+                        size="sm"
+                        className="h-8 whitespace-nowrap text-xs"
+                        disabled={hasUnpaidBase}
+                        onClick={() => openPreRentalHandover(selectedBooking)}
+                      >
+                        <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
+                      </Button>
+                    </>
                   ) : null}
 
                   {isActiveOrOverdue ? (
                     <>
+                      {hasUnpaidBase && selectedPaySummary ? (
+                        <span className="inline-flex h-8 items-center whitespace-nowrap rounded border border-red-200 bg-red-50 px-2.5 font-mono text-[11px] font-medium text-red-700">
+                          {tx(
+                            `Unpaid Balance · Due Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`,
+                            `Belum Lunas · Sisa Rp ${selectedPaySummary.baseRemainingAmount.toLocaleString('id-ID')}`
+                          )}
+                        </span>
+                      ) : null}
                       {overdueCalc?.isOverdue && selectedBooking.bookingStatus !== 'overdue' ? (
                         <Button
                           size="sm"
@@ -1257,7 +1417,7 @@ export function AdminBookingsPage() {
                         size="sm"
                         variant="ghost"
                         className="h-8 whitespace-nowrap text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
-                        disabled={busyId === selectedBooking.id}
+                        disabled={busyId === selectedBooking.id || hasUnpaidBase}
                         onClick={() => openDamageAssessment(selectedBooking)}
                       >
                         <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1266,7 +1426,7 @@ export function AdminBookingsPage() {
                       <Button
                         size="sm"
                         className="h-8 whitespace-nowrap text-xs"
-                        disabled={busyId === selectedBooking.id}
+                        disabled={busyId === selectedBooking.id || hasUnpaidBase}
                         onClick={() => void handleCleanReturn(selectedBooking)}
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1713,6 +1873,54 @@ export function AdminBookingsPage() {
               {savingCancel
                 ? tx('Cancelling...', 'Membatalkan...')
                 : tx('Confirm Cancellation', 'Konfirmasi Pembatalan')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Reject Payment Installment Dialog */}
+      <Dialog
+        open={Boolean(rejectTarget)}
+        onOpenChange={(o) => !o && !savingReject && setRejectTarget(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {tx('Reject Payment Proof', 'Tolak Bukti Pembayaran')}
+            </DialogTitle>
+            <DialogDescription>
+              {rejectTarget
+                ? `${rejectTarget.booking.invoiceNumber} · ${rejectTarget.payment.stageName} (Rp ${rejectTarget.payment.amount.toLocaleString('id-ID')})`
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 text-xs">
+            <Label>{tx('Rejection Reason (Shown to Renter)', 'Alasan Penolakan (Tampil ke Penyewa)')}</Label>
+            <Textarea
+              placeholder={tx(
+                'e.g. Blurry transfer receipt, nominal does not match, wrong destination bank...',
+                'Misal: Foto bukti buram, nominal transfer tidak sesuai, rekening tujuan salah...'
+              )}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={savingReject}
+              onClick={() => setRejectTarget(null)}
+            >
+              {tx('Cancel', 'Batal')}
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={savingReject}
+              onClick={() => void handleConfirmRejectInstallment()}
+            >
+              {savingReject
+                ? tx('Rejecting...', 'Menolak...')
+                : tx('Reject Proof', 'Tolak Bukti')}
             </Button>
           </DialogFooter>
         </DialogContent>

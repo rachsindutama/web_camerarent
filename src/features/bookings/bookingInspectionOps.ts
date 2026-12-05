@@ -18,6 +18,15 @@ export async function savePreRentalChecklistOp(
 ): Promise<void> {
   if (!db) throw new Error('Firestore not initialized');
 
+  if (params.dispatchActiveRent) {
+    const summary = getBookingPaymentSummary(booking);
+    if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
+      throw new Error(
+        `Tidak dapat menyerahkan unit: sisa tagihan Rp ${summary.baseRemainingAmount.toLocaleString('id-ID')} belum lunas.`
+      );
+    }
+  }
+
   await updateDoc(doc(db, 'bookings', booking.id), {
     preRentalChecklist: {
       photos: params.photos,
@@ -77,15 +86,26 @@ export async function completeCleanReturnOp(
 ): Promise<{ finalOverdueFine: number; netDepositRefund: number }> {
   if (!db) throw new Error('Firestore not initialized');
 
+  const summary = getBookingPaymentSummary(booking);
+  if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
+    throw new Error(
+      `Tidak dapat menyelesaikan pesanan: sisa tagihan Rp ${summary.baseRemainingAmount.toLocaleString('id-ID')} belum lunas.`
+    );
+  }
+
   const now = new Date();
   const overdueCalc = calculateOverdueFine(booking, bookingTenant, now);
   const newlyAssessedOverdue =
     overdueCalc.isOverdue && booking.overdueFine === 0 ? overdueCalc.estimatedFine : 0;
   const finalOverdueFine = Math.max(booking.overdueFine, newlyAssessedOverdue);
 
-  const deductedForOverdue = Math.min(finalOverdueFine, booking.deposit);
-  const extraOverdueDue = Math.max(0, finalOverdueFine - booking.deposit);
-  const netDepositRefund = Math.max(0, booking.deposit - deductedForOverdue);
+  const paidDeposit = Math.min(
+    booking.deposit,
+    Math.max(0, summary.verifiedAmount - (booking.subtotal + booking.deliveryFee))
+  );
+  const deductedForOverdue = Math.min(finalOverdueFine, paidDeposit);
+  const extraOverdueDue = Math.max(0, finalOverdueFine - paidDeposit);
+  const netDepositRefund = Math.max(0, paidDeposit - deductedForOverdue);
 
   const returnNote =
     finalOverdueFine > 0
@@ -288,6 +308,13 @@ export async function submitDamageReportOp(
   if (!db) throw new Error('Firestore not initialized');
   if (params.entries.length === 0) {
     throw new Error('Select at least one damaged unit.');
+  }
+
+  const summary = getBookingPaymentSummary(booking);
+  if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
+    throw new Error(
+      `Tidak dapat menyelesaikan pesanan: sisa tagihan Rp ${summary.baseRemainingAmount.toLocaleString('id-ID')} belum lunas.`
+    );
   }
 
   const now = new Date();
