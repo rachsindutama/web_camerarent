@@ -79,7 +79,10 @@ export function applySiteSeoToDocument(
   upsertLink('apple-touch-icon', favicon);
   upsertLink('canonical', seo.canonicalUrl);
 
-  upsertMeta('name', 'description', seo.metaDescription);
+  const metaDescription = seo.metaDescription.trim() || DEFAULT_SITE_SEO.metaDescription;
+  const ogImageUrl = seo.ogImageUrl.trim() || DEFAULT_SITE_SEO.ogImageUrl;
+
+  upsertMeta('name', 'description', metaDescription);
   upsertMeta('name', 'keywords', seo.metaKeywords);
   upsertMeta('name', 'robots', seo.robots);
   upsertMeta('name', 'theme-color', seo.themeColor);
@@ -88,16 +91,17 @@ export function applySiteSeoToDocument(
   upsertMeta('property', 'og:type', 'website');
   upsertMeta('property', 'og:site_name', seo.siteName);
   upsertMeta('property', 'og:title', title);
-  upsertMeta('property', 'og:description', seo.metaDescription);
+  upsertMeta('property', 'og:description', metaDescription);
   upsertMeta('property', 'og:locale', seo.locale);
   upsertMeta('property', 'og:url', seo.canonicalUrl);
-  upsertMeta('property', 'og:image', seo.ogImageUrl);
+  upsertMeta('property', 'og:image', ogImageUrl);
+  upsertMeta('property', 'og:image:secure_url', ogImageUrl);
 
   // Twitter / X Card
   upsertMeta('name', 'twitter:card', seo.twitterCard);
   upsertMeta('name', 'twitter:title', title);
-  upsertMeta('name', 'twitter:description', seo.metaDescription);
-  upsertMeta('name', 'twitter:image', seo.ogImageUrl);
+  upsertMeta('name', 'twitter:description', metaDescription);
+  upsertMeta('name', 'twitter:image', ogImageUrl);
   upsertMeta('name', 'twitter:site', seo.twitterHandle);
 
   if (options?.persistCache !== false) {

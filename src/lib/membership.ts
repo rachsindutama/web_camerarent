@@ -49,7 +49,7 @@ export interface PlatformSettings {
 
 export const DEFAULT_SITE_SEO: SiteSeoConfig = {
   siteName: 'CameraRent',
-  siteTitle: 'CameraRent — Production Gear & Camera Rental Operations',
+  siteTitle: 'CameraRent — Rental Kamera & Perlengkapan Produksi Foto Video',
   catalogHeading: 'Camera & Production Gear Catalog',
   catalogSubtitle:
     'Browse cinema cameras, lenses, lighting, and production kits available at official branches.',
@@ -57,15 +57,15 @@ export const DEFAULT_SITE_SEO: SiteSeoConfig = {
   logoUrl: '',
   faviconUrl: '/favicon.svg',
   metaDescription:
-    'Rent cinema cameras, professional lenses, lighting, and production kits with real-time serial-number availability at CameraRent.',
-  metaKeywords: 'camera rental, cinema lens rental, lighting rental, production gear, CameraRent',
+    'Katalog penyewaan kamera, lensa, lighting, dan perlengkapan produksi foto video.',
+  metaKeywords: 'sewa kamera, rental kamera, sewa lensa, sewa lighting, perlengkapan produksi foto video, CameraRent',
   canonicalUrl: 'https://project-camerarent.web.app',
   robots: 'index,follow',
   themeColor: '#18181b',
-  ogImageUrl: '',
+  ogImageUrl: 'https://project-camerarent.web.app/og-preview.png',
   twitterCard: 'summary_large_image',
   twitterHandle: '',
-  locale: 'en_US',
+  locale: 'id_ID',
 };
 
 export const DEFAULT_MEMBERSHIP_BENEFITS: Record<MembershipTier, MembershipBenefitConfig> = {
@@ -221,7 +221,7 @@ export function normalizePlatformSettings(
         ? (rawSeo.robots as RobotsDirective)
         : DEFAULT_SITE_SEO.robots,
       themeColor: pickStr(rawSeo.themeColor, DEFAULT_SITE_SEO.themeColor),
-      ogImageUrl: pickStr(rawSeo.ogImageUrl, DEFAULT_SITE_SEO.ogImageUrl, true),
+      ogImageUrl: pickStr(rawSeo.ogImageUrl, DEFAULT_SITE_SEO.ogImageUrl),
       twitterCard:
         rawSeo.twitterCard === 'summary' || rawSeo.twitterCard === 'summary_large_image'
           ? rawSeo.twitterCard
