@@ -528,8 +528,8 @@ export function MyBookingsPage() {
       )}
 
       <Dialog open={Boolean(proofTarget)} onOpenChange={(o) => !o && setProofTarget(null)}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
+        <DialogContent className="flex max-h-[88vh] max-w-lg flex-col gap-0 overflow-hidden p-0">
+          <DialogHeader className="shrink-0 border-b border-zinc-200 px-6 py-4 pr-12">
             <DialogTitle>
               {tx('Upload Transfer Receipt', 'Unggah Bukti Transfer')} — {proofTarget?.invoiceNumber}
             </DialogTitle>
@@ -540,6 +540,7 @@ export function MyBookingsPage() {
               )}
             </DialogDescription>
           </DialogHeader>
+          <div className="flex-1 overflow-y-auto px-6 py-4">
           {proofTarget
             ? (() => {
                 const targetSummary = getBookingPaymentSummary(proofTarget);
@@ -733,7 +734,8 @@ export function MyBookingsPage() {
                 );
               })()
             : null}
-          <DialogFooter>
+          </div>
+          <DialogFooter className="shrink-0 border-t border-zinc-200 bg-zinc-50/80 px-6 py-3">
             <Button variant="outline" onClick={() => setProofTarget(null)}>
               {tx('Cancel', 'Batal')}
             </Button>

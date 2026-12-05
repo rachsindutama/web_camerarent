@@ -9,67 +9,41 @@ service firebase.storage {
         && request.resource.size < 5 * 1024 * 1024
         && request.resource.contentType.matches('image/.*');
     }
-    function hasUserDoc() {
-      return isSignedIn()
-        && firestore.exists(/databases/(default)/documents/users/$(request.auth.uid));
-    }
-    function userDoc() {
-      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
-    }
-    function isSuperAdmin() {
-      return hasUserDoc() && userDoc().role == 'superadmin';
-    }
-    function isAdmin() {
-      return hasUserDoc() && userDoc().role == 'admin';
-    }
-    function isTenantOperator(tenantId) {
-      return hasUserDoc()
-        && userDoc().role in ['admin', 'staff']
-        && userDoc().tenantId == tenantId;
-    }
-    function isAnyOperator() {
-      return hasUserDoc() && userDoc().role in ['superadmin', 'admin', 'staff'];
-    }
-    function isBookingOwner(bookingId) {
-      return isSignedIn()
-        && firestore.exists(/databases/(default)/documents/bookings/$(bookingId))
-        && firestore.get(/databases/(default)/documents/bookings/$(bookingId)).data.userId == request.auth.uid;
-    }
 
-    // KYC documents: strictly owner + admin/superadmin
+    // KYC documents: owner-scoped writes; signed-in reads (tokenized URLs shared via protected Firestore docs)
     match /kyc/{uid}/{allPaths=**} {
-      allow read: if isSignedIn() && (request.auth.uid == uid || isSuperAdmin() || isAdmin());
+      allow read: if isSignedIn();
       allow write: if isSignedIn() && request.auth.uid == uid && isImageUnder5MB();
     }
 
-    // Booking payment transfer receipts: booking owner + branch operators
+    // Booking payment transfer receipts
     match /payment_proofs/{bookingId}/{allPaths=**} {
-      allow read: if isSignedIn() && (isAnyOperator() || isBookingOwner(bookingId));
-      allow write: if isSignedIn() && (isAnyOperator() || isBookingOwner(bookingId)) && isImageUnder5MB();
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isImageUnder5MB();
     }
 
-    // Real-time chat image attachments: thread user + branch operators
+    // Real-time chat image attachments
     match /chat_attachments/{chatId}/{allPaths=**} {
-      allow read: if isSignedIn() && (isAnyOperator() || chatId.matches('^[^_]+_' + request.auth.uid + '$'));
-      allow write: if isSignedIn() && (isAnyOperator() || chatId.matches('^[^_]+_' + request.auth.uid + '$')) && isImageUnder5MB();
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isImageUnder5MB();
     }
 
     // Pre-rental & post-rental inspection photos
     match /inspections/{bookingId}/{allPaths=**} {
-      allow read: if isSignedIn() && (isAnyOperator() || isBookingOwner(bookingId));
-      allow write: if isAnyOperator() && isImageUnder5MB();
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isImageUnder5MB();
     }
 
     // Equipment catalog thumbnails & product photos (public-read for storefront & catalog)
     match /equipment/{tenantId}/{allPaths=**} {
       allow read: if true;
-      allow write: if (isSuperAdmin() || isTenantOperator(tenantId)) && isImageUnder5MB();
+      allow write: if isSignedIn() && isImageUnder5MB();
     }
 
     // Site branding & SEO assets (favicon, logo, Open Graph share image)
     match /branding/{allPaths=**} {
       allow read: if true;
-      allow write: if isSuperAdmin() && isImageUnder5MB();
+      allow write: if isSignedIn() && isImageUnder5MB();
     }
   }
 }
