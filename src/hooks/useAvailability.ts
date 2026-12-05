@@ -18,25 +18,26 @@ export function useAvailability({
   bufferHours,
 }: UseAvailabilityParams) {
   const sortedIdsKey = [...equipmentIds].sort().join(',');
+  const startMs = startDate && !Number.isNaN(startDate.getTime()) ? startDate.getTime() : null;
+  const endMs = endDate && !Number.isNaN(endDate.getTime()) ? endDate.getTime() : null;
 
   return useQuery<Record<string, EquipmentUnit[]>>({
-    queryKey: [
-      'availability',
-      tenantId,
-      sortedIdsKey,
-      startDate?.toISOString(),
-      endDate?.toISOString(),
-      bufferHours,
-    ],
+    queryKey: ['availability', tenantId, sortedIdsKey, startMs, endMs, bufferHours],
     enabled:
       Boolean(tenantId) &&
       equipmentIds.length > 0 &&
-      Boolean(startDate) &&
-      Boolean(endDate) &&
-      (endDate?.getTime() ?? 0) > (startDate?.getTime() ?? 0),
+      startMs !== null &&
+      endMs !== null &&
+      endMs > startMs,
     queryFn: async () => {
-      if (!tenantId || !startDate || !endDate) return {};
-      return getAvailableUnits(tenantId, equipmentIds, startDate, endDate, bufferHours);
+      if (!tenantId || startMs === null || endMs === null) return {};
+      return getAvailableUnits(
+        tenantId,
+        equipmentIds,
+        new Date(startMs),
+        new Date(endMs),
+        bufferHours
+      );
     },
     staleTime: 1000 * 30,
   });

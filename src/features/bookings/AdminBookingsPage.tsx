@@ -38,9 +38,11 @@ import { usePlatformSettings } from '@/hooks/usePlatformSettings';
 import { useTenant } from '@/hooks/useTenant';
 import {
   applyOverdueFineOp,
+  cancelBookingOp,
   completeCleanReturnOp,
   savePreRentalChecklistOp,
   submitDamageReportOp,
+  type DamageReportUnitEntry,
 } from '@/features/bookings/bookingInspectionOps';
 import { BookingDetailModal } from '@/features/bookings/BookingDetailModal';
 import { computeNextPaymentStatus, getBookingPaymentSummary } from '@/lib/bookingPayments';
@@ -143,14 +145,24 @@ export function AdminBookingsPage() {
   const [handoverPhotosText, setHandoverPhotosText] = useState('');
   const [savingHandover, setSavingHandover] = useState(false);
 
-  // Post-rental damage assessment dialog (triggered from Booking Detail Modal)
+  // Post-rental multi-unit damage assessment dialog (triggered from Booking Detail Modal)
   const [damageTarget, setDamageTarget] = useState<Booking | null>(null);
-  const [damageUnitId, setDamageUnitId] = useState('');
-  const [damageSeverity, setDamageSeverity] = useState<DamageReport['severity']>('minor');
-  const [damageDesc, setDamageDesc] = useState('');
-  const [damageRepairCost, setDamageRepairCost] = useState(500000);
+  const [damageEntries, setDamageEntries] = useState<
+    Record<
+      string,
+      { selected: boolean; severity: DamageReport['severity']; repairCost: number; description: string }
+    >
+  >({});
+  const [damageIncludeOverdue, setDamageIncludeOverdue] = useState(true);
   const [damagePhotosText, setDamagePhotosText] = useState('');
   const [savingDamage, setSavingDamage] = useState(false);
+
+  // Cancel booking with DP/payment refund policy dialog
+  const [cancelTarget, setCancelTarget] = useState<Booking | null>(null);
+  const [cancelPolicy, setCancelPolicy] = useState<'full_refund' | 'forfeit' | 'custom'>('full_refund');
+  const [cancelCustomRefund, setCancelCustomRefund] = useState(0);
+  const [cancelReason, setCancelReason] = useState('');
+  const [savingCancel, setSavingCancel] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -239,6 +251,10 @@ export function AdminBookingsPage() {
     );
   }, [bookings, nowMs, queryClient, settings.paymentExpiryHours, tx]);
 
+  const isWaitingPaymentVerification = (b: Booking) =>
+    b.bookingStatus === 'waiting_verification' ||
+    (b.bookingStatus === 'pending_payment' && b.paymentStatus === 'waiting_verification');
+
   const counts = useMemo(() => {
     const map: Record<BookingStatus, number> = {
       pending_payment: 0,
@@ -250,7 +266,11 @@ export function AdminBookingsPage() {
       cancelled: 0,
     };
     bookings.forEach((b) => {
-      map[b.bookingStatus] = (map[b.bookingStatus] ?? 0) + 1;
+      if (isWaitingPaymentVerification(b)) {
+        map.waiting_verification += 1;
+      } else {
+        map[b.bookingStatus] = (map[b.bookingStatus] ?? 0) + 1;
+      }
     });
     return map;
   }, [bookings]);
@@ -259,7 +279,15 @@ export function AdminBookingsPage() {
     if (statusFilter === 'damage_reports') return [];
     const q = search.trim().toLowerCase();
     return bookings.filter((b) => {
-      if (statusFilter !== 'all' && b.bookingStatus !== statusFilter) return false;
+      if (statusFilter === 'waiting_verification') {
+        if (!isWaitingPaymentVerification(b)) return false;
+      } else if (statusFilter === 'pending_payment') {
+        if (b.bookingStatus !== 'pending_payment' || b.paymentStatus === 'waiting_verification') {
+          return false;
+        }
+      } else if (statusFilter !== 'all' && b.bookingStatus !== statusFilter) {
+        return false;
+      }
       if (!q) return true;
       const renterName = rentersById[b.userId]?.displayName?.toLowerCase() ?? '';
       const branchName = tenantById[b.tenantId]?.name?.toLowerCase() ?? '';
@@ -511,26 +539,47 @@ export function AdminBookingsPage() {
     }
   };
 
-  const handleCancelBooking = async (booking: Booking) => {
-    if (!db) return;
-    setBusyId(booking.id);
+  const openCancelDialog = (booking: Booking) => {
+    const verified = getBookingPaymentSummary(booking).verifiedAmount;
+    setCancelTarget(booking);
+    setCancelPolicy('full_refund');
+    setCancelCustomRefund(verified);
+    setCancelReason('');
+  };
+
+  const handleConfirmCancelBooking = async () => {
+    if (!cancelTarget || !userProfile) return;
+    setSavingCancel(true);
+    setBusyId(cancelTarget.id);
     try {
-      await updateDoc(doc(db, 'bookings', booking.id), {
-        bookingStatus: 'cancelled',
-        cancelledAt: Timestamp.now(),
-      });
-      await syncAvailabilitySlotStatus(booking.id, 'cancelled');
+      const { verifiedAmount, totalRefunded } = await cancelBookingOp(
+        cancelTarget,
+        {
+          refundPolicy: cancelPolicy,
+          customRefundAmount: cancelCustomRefund,
+          reason: cancelReason,
+        },
+        userProfile.uid
+      );
       await invalidateAllBookingQueries();
       toast.success(
-        tx(
-          `${booking.invoiceNumber} cancelled. Serial units released.`,
-          `${booking.invoiceNumber} dibatalkan. Unit SN dilepas kembali.`
-        )
+        verifiedAmount > 0
+          ? tx(
+              `${cancelTarget.invoiceNumber} cancelled. Refund Rp ${totalRefunded.toLocaleString('id-ID')} posted to Cash Flow & units released.`,
+              `${cancelTarget.invoiceNumber} dibatalkan. Refund Rp ${totalRefunded.toLocaleString('id-ID')} dicatat di Buku Kas & unit SN dilepas.`
+            )
+          : tx(
+              `${cancelTarget.invoiceNumber} cancelled. Serial units released.`,
+              `${cancelTarget.invoiceNumber} dibatalkan. Unit SN dilepas kembali.`
+            )
       );
+      setCancelTarget(null);
+      setDetailBookingId((cur) => (cur === cancelTarget.id ? null : cur));
     } catch (error) {
       console.error('Cancel booking error:', error);
       toast.error(tx('Failed to cancel booking.', 'Gagal membatalkan booking.'));
     } finally {
+      setSavingCancel(false);
       setBusyId(null);
     }
   };
@@ -629,44 +678,72 @@ export function AdminBookingsPage() {
 
   const openDamageAssessment = (booking: Booking) => {
     setDamageTarget(booking);
-    setDamageUnitId(booking.items[0]?.unitId ?? '');
-    setDamageSeverity('minor');
-    setDamageRepairCost(500000);
-    setDamageDesc('');
+    const initial: Record<
+      string,
+      { selected: boolean; severity: DamageReport['severity']; repairCost: number; description: string }
+    > = {};
+    booking.items.forEach((item, idx) => {
+      initial[item.unitId] = {
+        selected: idx === 0,
+        severity: 'minor',
+        repairCost: 500000,
+        description: '',
+      };
+    });
+    setDamageEntries(initial);
+    setDamageIncludeOverdue(true);
     setDamagePhotosText('');
   };
 
   const handleSubmitDamageReport = async () => {
-    if (!userProfile || !damageTarget || !damageUnitId) {
-      toast.error(tx('Select the damaged physical unit.', 'Pilih unit fisik yang mengalami kerusakan.'));
+    if (!userProfile || !damageTarget) return;
+    const selectedEntries: DamageReportUnitEntry[] = damageTarget.items
+      .filter((item) => damageEntries[item.unitId]?.selected)
+      .map((item) => {
+        const entry = damageEntries[item.unitId];
+        return {
+          unitId: item.unitId,
+          severity: entry.severity,
+          repairCost: Math.max(0, Number(entry.repairCost) || 0),
+          description: entry.description,
+        };
+      });
+
+    if (selectedEntries.length === 0) {
+      toast.error(
+        tx(
+          'Select at least one damaged physical unit.',
+          'Pilih minimal satu unit fisik yang mengalami kerusakan.'
+        )
+      );
       return;
     }
+
     setSavingDamage(true);
     try {
       const evidencePhotos = damagePhotosText
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean);
+      const damageTenant = tenantById[damageTarget.tenantId] ?? activeTenant ?? null;
       await submitDamageReportOp(
         damageTarget,
+        damageTenant,
         {
-          unitId: damageUnitId,
-          severity: damageSeverity,
-          description: damageDesc,
-          repairCost: damageRepairCost,
+          entries: selectedEntries,
           evidencePhotos,
+          includeOverdueFine: damageIncludeOverdue,
         },
         userProfile.uid
       );
       await invalidateAllBookingQueries();
       toast.success(
         tx(
-          'Damage report filed, unit moved to maintenance, and ledger updated.',
-          'Laporan kerusakan dicatat, unit dipindah ke maintenance, dan Buku Kas diperbarui.'
+          `${selectedEntries.length} damage report(s) filed, unit(s) moved to maintenance, and ledger updated.`,
+          `${selectedEntries.length} laporan kerusakan dicatat, unit dipindah ke maintenance, dan Buku Kas diperbarui.`
         )
       );
       setDamageTarget(null);
-      setDamageDesc('');
     } catch (error) {
       console.error('Damage report error:', error);
       toast.error(tx('Failed to file damage report.', 'Gagal mencatat laporan kerusakan.'));
@@ -1002,7 +1079,7 @@ export function AdminBookingsPage() {
                               variant="ghost"
                               className="h-7 w-7 text-red-600 hover:bg-red-50 hover:text-red-700"
                               disabled={busyId === b.id}
-                              onClick={() => void handleCancelBooking(b)}
+                              onClick={() => openCancelDialog(b)}
                               title={tx('Cancel booking', 'Batalkan booking')}
                             >
                               <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -1132,7 +1209,7 @@ export function AdminBookingsPage() {
                         variant="ghost"
                         className="h-8 whitespace-nowrap text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
                         disabled={busyId === selectedBooking.id}
-                        onClick={() => void handleCancelBooking(selectedBooking)}
+                        onClick={() => openCancelDialog(selectedBooking)}
                       >
                         <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
                         {tx('Cancel', 'Batalkan')}
@@ -1265,12 +1342,12 @@ export function AdminBookingsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Post-Rental Damage Assessment Modal */}
+      {/* Post-Rental Multi-Unit Damage + Overdue Assessment Modal */}
       <Dialog
         open={Boolean(damageTarget)}
         onOpenChange={(o) => !o && !savingDamage && setDamageTarget(null)}
       >
-        <DialogContent>
+        <DialogContent className="max-h-[88vh] max-w-2xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
               {tx('Post-Rental Damage Assessment', 'Penilaian Kerusakan Pasca-Sewa')}
@@ -1281,100 +1358,220 @@ export function AdminBookingsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-3">
-            <div className="space-y-1">
-              <Label>{tx('Affected Physical Unit (SN)', 'Unit Fisik Terdampak (SN)')}</Label>
-              <Select value={damageUnitId} onValueChange={setDamageUnitId}>
-                <SelectTrigger>
-                  <SelectValue placeholder={tx('Select unit...', 'Pilih unit...')} />
-                </SelectTrigger>
-                <SelectContent>
-                  {damageTarget?.items.map((item) => (
-                    <SelectItem key={item.unitId} value={item.unitId}>
-                      {item.equipmentName} ({item.serialNumber})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+          {damageTarget
+            ? (() => {
+                const damageTenant = tenantById[damageTarget.tenantId] ?? activeTenant ?? null;
+                const overdueCalc = calculateOverdueFine(damageTarget, damageTenant, new Date());
+                const assessedOverdue =
+                  damageTarget.overdueFine > 0
+                    ? damageTarget.overdueFine
+                    : damageIncludeOverdue && overdueCalc.isOverdue
+                      ? overdueCalc.estimatedFine
+                      : 0;
+                const totalRepair = damageTarget.items.reduce((sum, item) => {
+                  const st = damageEntries[item.unitId];
+                  return st?.selected ? sum + Math.max(0, Number(st.repairCost) || 0) : sum;
+                }, 0);
+                const combinedFine = totalRepair + assessedOverdue;
+                const deductedFromDeposit = Math.min(combinedFine, damageTarget.deposit);
+                const remainingDepositRefund = Math.max(
+                  0,
+                  damageTarget.deposit - deductedFromDeposit
+                );
+                const extraFineBilled = Math.max(0, combinedFine - damageTarget.deposit);
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <Label>{tx('Severity', 'Tingkat Kerusakan')}</Label>
-                <Select
-                  value={damageSeverity}
-                  onValueChange={(v) => setDamageSeverity(v as DamageReport['severity'])}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="minor">{tx('Minor', 'Ringan')}</SelectItem>
-                    <SelectItem value="major">{tx('Major', 'Berat')}</SelectItem>
-                    <SelectItem value="total_loss">{tx('Total Loss', 'Hilang / Rusak Total')}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1">
-                <Label>{tx('Repair Cost (IDR)', 'Biaya Perbaikan (IDR)')}</Label>
-                <Input
-                  type="number"
-                  className="font-mono"
-                  value={damageRepairCost}
-                  onChange={(e) => setDamageRepairCost(Number(e.target.value))}
-                />
-              </div>
-            </div>
+                return (
+                  <div className="space-y-3">
+                    <div className="space-y-2">
+                      <Label>
+                        {tx(
+                          'Select Damaged Physical Unit(s) & Cost',
+                          'Pilih Unit Fisik Terdampak & Biaya Perbaikan'
+                        )}
+                      </Label>
+                      <div className="space-y-2">
+                        {damageTarget.items.map((item) => {
+                          const entry = damageEntries[item.unitId] ?? {
+                            selected: false,
+                            severity: 'minor' as DamageReport['severity'],
+                            repairCost: 500000,
+                            description: '',
+                          };
+                          return (
+                            <div
+                              key={item.unitId}
+                              className={`rounded-md border p-3 text-xs transition-colors ${
+                                entry.selected
+                                  ? 'border-red-200 bg-red-50/40'
+                                  : 'border-zinc-200 bg-zinc-50/50'
+                              }`}
+                            >
+                              <label className="flex cursor-pointer items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={entry.selected}
+                                    onChange={(e) =>
+                                      setDamageEntries((prev) => ({
+                                        ...prev,
+                                        [item.unitId]: { ...entry, selected: e.target.checked },
+                                      }))
+                                    }
+                                    className="h-4 w-4 rounded border-zinc-300 accent-zinc-900"
+                                  />
+                                  <span className="font-medium text-zinc-950">
+                                    {item.equipmentName}
+                                  </span>
+                                </div>
+                                <SerialNumberTag serialNumber={item.serialNumber} />
+                              </label>
 
-            {damageTarget ? (
-              <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 font-mono text-[11px] space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">{tx('Deducted from Deposit', 'Potong Deposit')}</span>
-                  <CurrencyText amount={Math.min(Math.max(0, damageRepairCost), damageTarget.deposit)} />
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">{tx('Remaining Deposit Refund', 'Sisa Refund Deposit')}</span>
-                  <CurrencyText
-                    amount={Math.max(0, damageTarget.deposit - Math.max(0, damageRepairCost))}
-                    className="text-emerald-700"
-                  />
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">{tx('Extra Fine Billed', 'Tagihan Denda Tambahan')}</span>
-                  <CurrencyText
-                    amount={Math.max(0, Math.max(0, damageRepairCost) - damageTarget.deposit)}
-                    className="text-red-700"
-                  />
-                </div>
-              </div>
-            ) : null}
+                              {entry.selected ? (
+                                <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-12">
+                                  <div className="sm:col-span-4">
+                                    <Select
+                                      value={entry.severity}
+                                      onValueChange={(v) =>
+                                        setDamageEntries((prev) => ({
+                                          ...prev,
+                                          [item.unitId]: {
+                                            ...entry,
+                                            severity: v as DamageReport['severity'],
+                                          },
+                                        }))
+                                      }
+                                    >
+                                      <SelectTrigger className="h-8 bg-white text-xs">
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="minor">
+                                          {tx('Minor', 'Ringan')}
+                                        </SelectItem>
+                                        <SelectItem value="major">
+                                          {tx('Major', 'Berat')}
+                                        </SelectItem>
+                                        <SelectItem value="total_loss">
+                                          {tx('Total Loss', 'Hilang / Total')}
+                                        </SelectItem>
+                                      </SelectContent>
+                                    </Select>
+                                  </div>
+                                  <div className="sm:col-span-4">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      className="h-8 bg-white font-mono text-xs"
+                                      placeholder={tx('Repair Cost', 'Biaya Perbaikan')}
+                                      value={entry.repairCost}
+                                      onChange={(e) =>
+                                        setDamageEntries((prev) => ({
+                                          ...prev,
+                                          [item.unitId]: {
+                                            ...entry,
+                                            repairCost: Number(e.target.value),
+                                          },
+                                        }))
+                                      }
+                                    />
+                                  </div>
+                                  <div className="sm:col-span-4">
+                                    <Input
+                                      className="h-8 bg-white text-xs"
+                                      placeholder={tx('Damage note...', 'Catatan kerusakan...')}
+                                      value={entry.description}
+                                      onChange={(e) =>
+                                        setDamageEntries((prev) => ({
+                                          ...prev,
+                                          [item.unitId]: { ...entry, description: e.target.value },
+                                        }))
+                                      }
+                                    />
+                                  </div>
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
 
-            <div className="space-y-1">
-              <Label>{tx('Damage Description', 'Deskripsi Kerusakan')}</Label>
-              <Textarea
-                placeholder={tx(
-                  'Describe physical damage, scratch, or missing accessory...',
-                  'Jelaskan kerusakan fisik, goresan, atau aksesoris yang hilang...'
-                )}
-                value={damageDesc}
-                onChange={(e) => setDamageDesc(e.target.value)}
-              />
-            </div>
+                    {overdueCalc.isOverdue && damageTarget.overdueFine === 0 ? (
+                      <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-950">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={damageIncludeOverdue}
+                            onChange={(e) => setDamageIncludeOverdue(e.target.checked)}
+                            className="h-4 w-4 rounded border-amber-400 accent-zinc-900"
+                          />
+                          <span>
+                            {tx(
+                              `Include late return overdue fine (+${overdueCalc.billableLateHours}h)`,
+                              `Sertakan denda keterlambatan (+${overdueCalc.billableLateHours} jam)`
+                            )}
+                          </span>
+                        </span>
+                        <CurrencyText
+                          amount={overdueCalc.estimatedFine}
+                          className="font-mono font-semibold"
+                        />
+                      </label>
+                    ) : null}
 
-            <div className="space-y-1">
-              <Label>
-                {tx(
-                  'Evidence Photo URLs (one per line, optional)',
-                  'URL Foto Bukti Kerusakan (satu per baris, opsional)'
-                )}
-              </Label>
-              <Textarea
-                placeholder="https://..."
-                value={damagePhotosText}
-                onChange={(e) => setDamagePhotosText(e.target.value)}
-              />
-            </div>
-          </div>
+                    <div className="space-y-1 rounded-md border border-zinc-200 bg-zinc-50 p-3 font-mono text-[11px]">
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">
+                          {tx('Total Repair Cost', 'Total Biaya Perbaikan')}
+                        </span>
+                        <CurrencyText amount={totalRepair} />
+                      </div>
+                      {assessedOverdue > 0 ? (
+                        <div className="flex justify-between text-amber-800">
+                          <span>{tx('Overdue Fine', 'Denda Overdue')}</span>
+                          <CurrencyText amount={assessedOverdue} />
+                        </div>
+                      ) : null}
+                      <div className="flex justify-between border-t border-zinc-200 pt-1">
+                        <span className="text-zinc-500">
+                          {tx('Deducted from Deposit', 'Potong Deposit')}
+                        </span>
+                        <CurrencyText amount={deductedFromDeposit} />
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">
+                          {tx('Remaining Deposit Refund', 'Sisa Refund Deposit')}
+                        </span>
+                        <CurrencyText
+                          amount={remainingDepositRefund}
+                          className="text-emerald-700"
+                        />
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">
+                          {tx('Extra Fine Billed', 'Tagihan Denda Tambahan')}
+                        </span>
+                        <CurrencyText amount={extraFineBilled} className="text-red-700" />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label>
+                        {tx(
+                          'Evidence Photo URLs (one per line, optional)',
+                          'URL Foto Bukti Kerusakan (satu per baris, opsional)'
+                        )}
+                      </Label>
+                      <Textarea
+                        placeholder="https://..."
+                        value={damagePhotosText}
+                        onChange={(e) => setDamagePhotosText(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                );
+              })()
+            : null}
 
           <DialogFooter>
             <Button
@@ -1392,6 +1589,130 @@ export function AdminBookingsPage() {
               {savingDamage
                 ? tx('Submitting...', 'Menyimpan...')
                 : tx('File Damage Report & Settle', 'Simpan Laporan & Selesaikan')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Cancel Booking & DP / Payment Refund Policy Modal */}
+      <Dialog
+        open={Boolean(cancelTarget)}
+        onOpenChange={(o) => !o && !savingCancel && setCancelTarget(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {tx('Cancel Booking', 'Batalkan Booking')} — {cancelTarget?.invoiceNumber}
+            </DialogTitle>
+            <DialogDescription>
+              {tx(
+                'Release reserved serial units and settle any verified DP / payment in Cash Flow.',
+                'Melepas unit SN terpesan serta menyelesaikan status DP / pembayaran terverifikasi ke Buku Kas.'
+              )}
+            </DialogDescription>
+          </DialogHeader>
+
+          {cancelTarget
+            ? (() => {
+                const verifiedAmount = getBookingPaymentSummary(cancelTarget).verifiedAmount;
+                return (
+                  <div className="space-y-3 text-xs">
+                    {verifiedAmount > 0 ? (
+                      <div className="space-y-2.5 rounded-md border border-zinc-200 bg-zinc-50 p-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-zinc-600">
+                            {tx('Verified Funds Received', 'Dana Terverifikasi Masuk')}
+                          </span>
+                          <CurrencyText
+                            amount={verifiedAmount}
+                            className="font-mono font-semibold text-zinc-950"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">
+                            {tx('Refund / Forfeit Policy', 'Kebijakan Pengembalian Dana')}
+                          </Label>
+                          <Select
+                            value={cancelPolicy}
+                            onValueChange={(v) =>
+                              setCancelPolicy(v as 'full_refund' | 'forfeit' | 'custom')
+                            }
+                          >
+                            <SelectTrigger className="h-8 bg-white text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="full_refund">
+                                {tx('Full Refund (100%)', 'Kembalikan Penuh (100%)')}
+                              </SelectItem>
+                              <SelectItem value="forfeit">
+                                {tx('Forfeit DP / Non-Refundable', 'DP Hangus (Tanpa Refund)')}
+                              </SelectItem>
+                              <SelectItem value="custom">
+                                {tx('Custom Refund Amount', 'Nominal Refund Kustom')}
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+
+                        {cancelPolicy === 'custom' ? (
+                          <div className="space-y-1">
+                            <Label className="text-[11px]">
+                              {tx('Refund Amount (IDR)', 'Nominal Dikembalikan (IDR)')}
+                            </Label>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={verifiedAmount}
+                              className="h-8 bg-white font-mono text-xs"
+                              value={cancelCustomRefund}
+                              onChange={(e) => setCancelCustomRefund(Number(e.target.value))}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <p className="rounded-md border border-zinc-200 bg-zinc-50 p-3 text-zinc-600">
+                        {tx(
+                          'No verified payments recorded yet. Cancelling will release all allocated units immediately.',
+                          'Belum ada dana terverifikasi. Pembatalan langsung melepas seluruh unit SN yang dialokasikan.'
+                        )}
+                      </p>
+                    )}
+
+                    <div className="space-y-1">
+                      <Label>{tx('Cancellation Reason (Optional)', 'Alasan Pembatalan (Opsional)')}</Label>
+                      <Input
+                        placeholder={tx(
+                          'e.g. Renter rescheduled, transfer timeout...',
+                          'Misal: Penyewa batal jadwal, batas waktu transfer habis...'
+                        )}
+                        value={cancelReason}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                );
+              })()
+            : null}
+
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={savingCancel}
+              onClick={() => setCancelTarget(null)}
+            >
+              {tx('Back', 'Kembali')}
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={savingCancel}
+              onClick={() => void handleConfirmCancelBooking()}
+            >
+              {savingCancel
+                ? tx('Cancelling...', 'Membatalkan...')
+                : tx('Confirm Cancellation', 'Konfirmasi Pembatalan')}
             </Button>
           </DialogFooter>
         </DialogContent>

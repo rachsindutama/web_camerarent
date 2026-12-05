@@ -221,8 +221,16 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
     safeRenterPage * RENTER_PAGE_SIZE
   );
 
-  const startDate = useMemo(() => (startDateIso ? new Date(startDateIso) : null), [startDateIso]);
-  const endDate = useMemo(() => (endDateIso ? new Date(endDateIso) : null), [endDateIso]);
+  const startDate = useMemo(() => {
+    if (!startDateIso) return null;
+    const d = new Date(startDateIso);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }, [startDateIso]);
+  const endDate = useMemo(() => {
+    if (!endDateIso) return null;
+    const d = new Date(endDateIso);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }, [endDateIso]);
   const isValidRange =
     Boolean(startDate && endDate) && (endDate?.getTime() ?? 0) > (startDate?.getTime() ?? 0);
 
@@ -1077,12 +1085,13 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
             <CardTitle className="flex items-center justify-between text-sm">
               <span className="flex items-center gap-2">
                 <ShoppingBag className="h-4 w-4 text-zinc-500" strokeWidth={1.5} />
-                Booking Draft
+                {tx('Booking Draft', 'Draft Booking')}
               </span>
               <div className="flex items-center gap-1.5">
                 {!isGuest ? <MembershipBadge tier={memberTier} /> : null}
                 <span className="font-mono text-[11px] font-normal text-zinc-400">
-                  {rentalDays}d
+                  {rentalDays}
+                  {tx('d', 'h')}
                 </span>
               </div>
             </CardTitle>
@@ -1322,7 +1331,10 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
 
             {!cartHasItems ? (
               <p className="py-6 text-center text-xs text-zinc-400">
-                Add camera gear or a production kit from the catalog to build a booking.
+                {tx(
+                  'Add camera gear or a production kit from the catalog to build a booking.',
+                  'Tambahkan kamera, lensa, atau paket kit dari katalog untuk membuat pesanan.'
+                )}
               </p>
             ) : (
               <div className="space-y-2">
@@ -1400,7 +1412,7 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
             <div className="space-y-2">
               <Label className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500">
                 <Truck className="h-3.5 w-3.5" strokeWidth={1.5} />
-                Logistics Mode
+                {tx('Logistics Mode', 'Mode Logistik')}
               </Label>
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -1412,7 +1424,7 @@ export function CatalogPage({ onRequireAuth }: CatalogPageProps = {}) {
                       : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
                   }`}
                 >
-                  <p className="font-medium">Self-Pickup</p>
+                  <p className="font-medium">{tx('Self-Pickup', 'Ambil Sendiri')}</p>
                   <p className="font-mono text-[10px] opacity-75">Rp 0</p>
                 </button>
                 <button

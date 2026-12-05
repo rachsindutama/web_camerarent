@@ -147,6 +147,7 @@ export interface Booking {
   cancelledAt?: Timestamp;             // Actual timestamp when booking cancelled
   returnNotes?: string;                // Summary of post-rental return inspection
   damagedUnitId?: string;              // Specific physical equipment unit damaged (if any)
+  damagedUnitIds?: string[];           // Multi-unit damaged IDs (if multiple damaged)
   subtotal: number;
   discountAmount?: number;             // Membership tier rental discount (IDR)
   membershipTier?: MembershipTier;     // Snapshot of renter tier at checkout

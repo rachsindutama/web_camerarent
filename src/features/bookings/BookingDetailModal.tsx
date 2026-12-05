@@ -144,6 +144,7 @@ export function BookingDetailModal({
   const damagedUnitIds = new Set<string>([
     ...Object.keys(damageByUnitId),
     ...(booking.damagedUnitId ? [booking.damagedUnitId] : []),
+    ...(booking.damagedUnitIds ?? []),
   ]);
 
   const severityLabel = (sev: DamageReport['severity']) => {

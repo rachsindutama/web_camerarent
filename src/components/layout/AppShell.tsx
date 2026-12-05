@@ -2,12 +2,15 @@ import type { ReactNode } from 'react';
 import { Outlet } from 'react-router-dom';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Topbar } from '@/components/layout/Topbar';
+import { useGlobalAutoExpiry } from '@/hooks/useGlobalAutoExpiry';
 
 interface AppShellProps {
   children?: ReactNode;
 }
 
 export function AppShell({ children }: AppShellProps) {
+  useGlobalAutoExpiry();
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-50/60">
       <Sidebar />

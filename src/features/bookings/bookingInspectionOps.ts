@@ -1,8 +1,16 @@
 import { addDoc, collection, doc, Timestamp, updateDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { syncAvailabilitySlotStatus } from '@/lib/availability';
+import { getBookingPaymentSummary } from '@/lib/bookingPayments';
 import { calculateOverdueFine } from '@/hooks/useOverdueCalc';
 import type { Booking, DamageReport, Tenant } from '@/types/schema';
+
+export interface DamageReportUnitEntry {
+  unitId: string;
+  severity: DamageReport['severity'];
+  description: string;
+  repairCost: number;
+}
 
 export async function savePreRentalChecklistOp(
   booking: Booking,
@@ -154,77 +162,245 @@ export async function completeCleanReturnOp(
   return { finalOverdueFine, netDepositRefund };
 }
 
-export async function submitDamageReportOp(
+export async function cancelBookingOp(
   booking: Booking,
   params: {
-    unitId: string;
-    severity: DamageReport['severity'];
-    description: string;
-    repairCost: number;
-    evidencePhotos: string[];
+    refundPolicy: 'full_refund' | 'forfeit' | 'custom';
+    customRefundAmount?: number;
+    reason?: string;
   },
   verifiedByUid: string
-): Promise<void> {
+): Promise<{ verifiedAmount: number; totalRefunded: number }> {
   if (!db) throw new Error('Firestore not initialized');
 
-  const repairCost = Math.max(0, Number(params.repairCost));
-  const deductedFromDeposit = Math.min(repairCost, booking.deposit);
-  const extraFineAmount = Math.max(0, repairCost - booking.deposit);
-  const remainingDepositRefund = Math.max(0, booking.deposit - deductedFromDeposit);
+  const summary = getBookingPaymentSummary(booking);
+  const verifiedAmount = summary.verifiedAmount;
+  const depositPortionCovered = Math.min(
+    booking.deposit,
+    Math.max(0, verifiedAmount - (booking.subtotal + booking.deliveryFee))
+  );
 
-  await addDoc(collection(db, 'damage_reports'), {
-    bookingId: booking.id,
-    unitId: params.unitId,
-    tenantId: booking.tenantId,
-    reportedBy: verifiedByUid,
-    severity: params.severity,
-    description: params.description.trim() || 'Post-rental equipment damage assessed.',
-    evidencePhotos: params.evidencePhotos,
-    repairCost,
-    deductedFromDeposit,
-    extraFineAmount,
-    status: 'open',
-    createdAt: Timestamp.now(),
+  let totalRefunded = 0;
+  if (verifiedAmount > 0) {
+    if (params.refundPolicy === 'full_refund') {
+      totalRefunded = verifiedAmount;
+    } else if (params.refundPolicy === 'custom') {
+      totalRefunded = Math.min(verifiedAmount, Math.max(0, Number(params.customRefundAmount) || 0));
+    }
+  }
+
+  const depositRefunded = Math.min(depositPortionCovered, totalRefunded);
+  const rentalRefunded = Math.max(0, totalRefunded - depositRefunded);
+  const depositForfeited = Math.max(0, depositPortionCovered - depositRefunded);
+
+  const reasonText = params.reason?.trim() ? ` — ${params.reason.trim()}` : '';
+  const cancelNote =
+    verifiedAmount > 0
+      ? `Booking dibatalkan${reasonText}. Dana terverifikasi Rp ${verifiedAmount.toLocaleString('id-ID')}: dikembalikan Rp ${totalRefunded.toLocaleString('id-ID')}, ditahan/hangus Rp ${(verifiedAmount - totalRefunded).toLocaleString('id-ID')}.`
+      : `Booking dibatalkan${reasonText}.`;
+
+  await updateDoc(doc(db, 'bookings', booking.id), {
+    bookingStatus: 'cancelled',
+    ...(totalRefunded > 0 ? { paymentStatus: 'refunded' as const } : {}),
+    cancelledAt: Timestamp.now(),
+    returnNotes: cancelNote,
   });
 
+  await syncAvailabilitySlotStatus(
+    booking.id,
+    'cancelled',
+    booking.items.map((i) => i.unitId)
+  );
+
+  const nowTs = Timestamp.now();
+
+  if (depositRefunded > 0) {
+    await addDoc(collection(db, 'transactions'), {
+      tenantId: booking.tenantId,
+      bookingId: booking.id,
+      type: 'deposit_refund',
+      category: 'liability',
+      amount: depositRefunded,
+      paymentMethod: 'bank_transfer',
+      notes: `Cancellation deposit refund for ${booking.invoiceNumber}`,
+      verifiedBy: verifiedByUid,
+      createdAt: nowTs,
+    });
+  }
+
+  if (depositForfeited > 0) {
+    await addDoc(collection(db, 'transactions'), {
+      tenantId: booking.tenantId,
+      bookingId: booking.id,
+      type: 'deposit_refund',
+      category: 'liability',
+      amount: depositForfeited,
+      paymentMethod: 'bank_transfer',
+      notes: `Deposit liability cleared (forfeited on cancellation) for ${booking.invoiceNumber}`,
+      verifiedBy: verifiedByUid,
+      createdAt: nowTs,
+    });
+    await addDoc(collection(db, 'transactions'), {
+      tenantId: booking.tenantId,
+      bookingId: booking.id,
+      type: 'rental_income',
+      category: 'revenue',
+      amount: depositForfeited,
+      paymentMethod: 'bank_transfer',
+      notes: `Forfeited deposit on cancelled booking ${booking.invoiceNumber}`,
+      verifiedBy: verifiedByUid,
+      createdAt: nowTs,
+    });
+  }
+
+  if (rentalRefunded > 0) {
+    await addDoc(collection(db, 'transactions'), {
+      tenantId: booking.tenantId,
+      bookingId: booking.id,
+      type: 'operational_expense',
+      category: 'expense',
+      amount: rentalRefunded,
+      paymentMethod: 'bank_transfer',
+      notes: `Cancellation rental refund for ${booking.invoiceNumber}${reasonText}`,
+      verifiedBy: verifiedByUid,
+      createdAt: nowTs,
+    });
+  }
+
+  return { verifiedAmount, totalRefunded };
+}
+
+export async function submitDamageReportOp(
+  booking: Booking,
+  bookingTenant: Tenant | null,
+  params: {
+    entries: DamageReportUnitEntry[];
+    evidencePhotos: string[];
+    includeOverdueFine?: boolean;
+  },
+  verifiedByUid: string
+): Promise<{
+  totalRepairCost: number;
+  finalOverdueFine: number;
+  remainingDepositRefund: number;
+  extraFineAmount: number;
+}> {
+  if (!db) throw new Error('Firestore not initialized');
+  if (params.entries.length === 0) {
+    throw new Error('Select at least one damaged unit.');
+  }
+
+  const now = new Date();
+  const includeOverdue = params.includeOverdueFine !== false;
+  const overdueCalc = calculateOverdueFine(booking, bookingTenant, now);
+  const newlyAssessedOverdue =
+    includeOverdue && overdueCalc.isOverdue && booking.overdueFine === 0
+      ? overdueCalc.estimatedFine
+      : 0;
+  const finalOverdueFine = Math.max(booking.overdueFine, newlyAssessedOverdue);
+
+  const normalizedEntries = params.entries.map((e) => ({
+    ...e,
+    repairCost: Math.max(0, Number(e.repairCost) || 0),
+    description: e.description.trim() || 'Post-rental equipment damage assessed.',
+  }));
+
+  const totalRepairCost = normalizedEntries.reduce((sum, e) => sum + e.repairCost, 0);
+  const combinedFine = totalRepairCost + finalOverdueFine;
+  const deductedFromDeposit = Math.min(combinedFine, booking.deposit);
+  const extraFineAmount = Math.max(0, combinedFine - booking.deposit);
+  const remainingDepositRefund = Math.max(0, booking.deposit - deductedFromDeposit);
+
+  const damagedSet = new Set(normalizedEntries.map((e) => e.unitId));
+  let depositPoolRemaining = Math.max(0, booking.deposit - finalOverdueFine);
+
+  for (const entry of normalizedEntries) {
+    const deductedForEntry = Math.min(entry.repairCost, depositPoolRemaining);
+    depositPoolRemaining = Math.max(0, depositPoolRemaining - deductedForEntry);
+    const extraForEntry = Math.max(0, entry.repairCost - deductedForEntry);
+
+    await addDoc(collection(db, 'damage_reports'), {
+      bookingId: booking.id,
+      unitId: entry.unitId,
+      tenantId: booking.tenantId,
+      reportedBy: verifiedByUid,
+      severity: entry.severity,
+      description: entry.description,
+      evidencePhotos: params.evidencePhotos,
+      repairCost: entry.repairCost,
+      deductedFromDeposit: deductedForEntry,
+      extraFineAmount: extraForEntry,
+      status: 'open',
+      createdAt: Timestamp.fromDate(now),
+    });
+  }
+
   for (const item of booking.items) {
+    const isDamaged = damagedSet.has(item.unitId);
     await updateDoc(doc(db, 'equipment_units', item.unitId), {
-      status: item.unitId === params.unitId ? 'maintenance' : 'available',
-      ...(item.unitId === params.unitId ? { condition: 'damaged' } : {}),
+      status: isDamaged ? 'maintenance' : 'available',
+      ...(isDamaged ? { condition: 'damaged' } : {}),
       lastCheckedAt: Timestamp.now(),
     });
   }
 
-  const damagedItem = booking.items.find((i) => i.unitId === params.unitId);
-  const damagedUnitLabel = damagedItem
-    ? `${damagedItem.equipmentName} (${damagedItem.serialNumber})`
-    : params.unitId;
+  const damagedLabels = normalizedEntries
+    .map((e) => {
+      const item = booking.items.find((i) => i.unitId === e.unitId);
+      return item ? `${item.equipmentName} (${item.serialNumber})` : e.unitId;
+    })
+    .join(', ');
+
+  const overdueNote =
+    finalOverdueFine > 0
+      ? ` + denda overdue Rp ${finalOverdueFine.toLocaleString('id-ID')}`
+      : '';
 
   await updateDoc(doc(db, 'bookings', booking.id), {
-    damageFine: repairCost,
-    damagedUnitId: params.unitId,
+    damageFine: totalRepairCost,
+    overdueFine: finalOverdueFine,
+    damagedUnitId: normalizedEntries[0].unitId,
+    damagedUnitIds: normalizedEntries.map((e) => e.unitId),
     bookingStatus: 'completed',
     paymentStatus: remainingDepositRefund > 0 ? 'refunded' : 'paid',
-    returnedAt: Timestamp.now(),
-    returnNotes: `Dikembalikan dengan laporan kerusakan pada ${damagedUnitLabel} (${params.severity}) — biaya perbaikan Rp ${repairCost.toLocaleString('id-ID')}.`,
+    returnedAt: Timestamp.fromDate(now),
+    returnNotes: `Dikembalikan dengan laporan kerusakan (${normalizedEntries.length} unit: ${damagedLabels}) — biaya perbaikan Rp ${totalRepairCost.toLocaleString('id-ID')}${overdueNote}.`,
     totalAmount:
       booking.subtotal +
       booking.deliveryFee +
       booking.deposit +
-      booking.overdueFine +
       extraFineAmount,
   });
-  await syncAvailabilitySlotStatus(booking.id, 'completed');
 
-  if (repairCost > 0) {
+  await syncAvailabilitySlotStatus(
+    booking.id,
+    'completed',
+    booking.items.map((i) => i.unitId)
+  );
+
+  if (newlyAssessedOverdue > 0) {
+    await addDoc(collection(db, 'transactions'), {
+      tenantId: booking.tenantId,
+      bookingId: booking.id,
+      type: 'overdue_fine',
+      category: 'revenue',
+      amount: newlyAssessedOverdue,
+      paymentMethod: 'bank_transfer',
+      notes: `Overdue fine on damaged return (${overdueCalc.billableLateHours}h late) for ${booking.invoiceNumber}`,
+      verifiedBy: verifiedByUid,
+      createdAt: Timestamp.now(),
+    });
+  }
+
+  if (totalRepairCost > 0) {
     await addDoc(collection(db, 'transactions'), {
       tenantId: booking.tenantId,
       bookingId: booking.id,
       type: 'damage_fine',
       category: 'revenue',
-      amount: repairCost,
+      amount: totalRepairCost,
       paymentMethod: 'bank_transfer',
-      notes: `Damage fine (${params.severity}) for ${booking.invoiceNumber} — Deducted Rp ${deductedFromDeposit}, Extra Rp ${extraFineAmount}`,
+      notes: `Damage fine (${normalizedEntries.length} unit) for ${booking.invoiceNumber} — Total Repair Rp ${totalRepairCost}, Extra Rp ${extraFineAmount}`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
     });
@@ -238,7 +414,7 @@ export async function submitDamageReportOp(
       category: 'liability',
       amount: deductedFromDeposit,
       paymentMethod: 'bank_transfer',
-      notes: `Deposit forfeited to cover damage fine (${booking.invoiceNumber})`,
+      notes: `Deposit forfeited to cover damage${finalOverdueFine > 0 ? ' & overdue' : ''} fine (${booking.invoiceNumber})`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
     });
@@ -252,10 +428,17 @@ export async function submitDamageReportOp(
       category: 'liability',
       amount: remainingDepositRefund,
       paymentMethod: 'bank_transfer',
-      notes: `Partial deposit refund after damage deduction (${booking.invoiceNumber})`,
+      notes: `Partial deposit refund after deduction (${booking.invoiceNumber})`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
     });
   }
+
+  return {
+    totalRepairCost,
+    finalOverdueFine,
+    remainingDepositRefund,
+    extraFineAmount,
+  };
 }
 

@@ -1,7 +1,8 @@
-import { Link, useLocation } from 'react-router-dom';
-import { LogOut, FileCheck2, ShieldCheck } from 'lucide-react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Bell, BellOff, BellRing, FileCheck2, LogOut, ShieldCheck } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
 import { useI18n } from '@/hooks/useI18n';
+import { useRealtimeNotifications } from '@/hooks/useRealtimeNotifications';
 import { getInitials } from '@/lib/utils';
 import { TenantSwitcher } from '@/components/layout/TenantSwitcher';
 import { LanguageToggle } from '@/components/shared/LanguageToggle';
@@ -40,8 +41,16 @@ const ROUTE_TITLES: Record<string, [string, string]> = {
 
 export function Topbar() {
   const location = useLocation();
+  const navigate = useNavigate();
   const { userProfile, signOut } = useAuth();
   const { tx } = useI18n();
+  const {
+    items: notificationItems,
+    totalCount: notificationCount,
+    hasUrgent,
+    browserPushEnabled,
+    toggleBrowserPush,
+  } = useRealtimeNotifications();
 
   const titlePair = ROUTE_TITLES[location.pathname];
   const pageTitle = titlePair
@@ -58,6 +67,85 @@ export function Topbar() {
 
       <div className="flex items-center gap-2.5">
         <LanguageToggle />
+
+        {userProfile ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                title={tx('Notifications & Alerts', 'Notifikasi & Peringatan')}
+                className="relative flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-950 focus:outline-none"
+              >
+                <Bell className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {notificationCount > 0 ? (
+                  <span
+                    className={`absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold text-white ${
+                      hasUrgent ? 'bg-red-600' : 'bg-zinc-900'
+                    }`}
+                  >
+                    {notificationCount}
+                  </span>
+                ) : null}
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-80">
+              <DropdownMenuLabel className="flex items-center justify-between gap-2">
+                <span>{tx('Actionable Alerts', 'Notifikasi Aktif')}</span>
+                <button
+                  type="button"
+                  onClick={() => void toggleBrowserPush()}
+                  className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] font-normal text-zinc-600 hover:bg-zinc-100 hover:text-zinc-950"
+                >
+                  {browserPushEnabled ? (
+                    <>
+                      <BellRing className="h-2.5 w-2.5 text-emerald-600" strokeWidth={1.75} />
+                      {tx('Push On', 'Push Aktif')}
+                    </>
+                  ) : (
+                    <>
+                      <BellOff className="h-2.5 w-2.5 text-zinc-400" strokeWidth={1.75} />
+                      {tx('Push Off', 'Push Mati')}
+                    </>
+                  )}
+                </button>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              {notificationItems.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs text-zinc-400">
+                  {tx('All queues are clear.', 'Tidak ada antrean yang perlu tindakan.')}
+                </div>
+              ) : (
+                notificationItems.map((item) => (
+                  <DropdownMenuItem
+                    key={item.id}
+                    onSelect={() => navigate(item.href)}
+                    className="cursor-pointer flex-col items-start gap-0.5 py-2"
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span
+                        className={`text-xs font-medium ${
+                          item.severity === 'urgent' ? 'text-red-700' : 'text-zinc-900'
+                        }`}
+                      >
+                        {item.title}
+                      </span>
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          item.severity === 'urgent'
+                            ? 'bg-red-600'
+                            : item.severity === 'warning'
+                              ? 'bg-amber-500'
+                              : 'bg-zinc-900'
+                        }`}
+                      />
+                    </div>
+                    <p className="text-[11px] leading-snug text-zinc-500">{item.description}</p>
+                  </DropdownMenuItem>
+                ))
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
 
         {userProfile && userProfile.role === 'user' ? (
           <>

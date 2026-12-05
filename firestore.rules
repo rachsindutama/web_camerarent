@@ -130,9 +130,16 @@ service cloud.firestore {
       allow update: if isSuperAdmin() || (resource != null && isTenantOperator(resource.data.tenantId)) || (
         isSignedIn() &&
         get(/databases/$(database)/documents/bookings/$(slotId)).data.userId == request.auth.uid &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
-        request.resource.data.status == 'cancelled'
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bookingStatus']) &&
+        request.resource.data.bookingStatus == 'cancelled'
       );
+      allow delete: if isSuperAdmin();
+    }
+
+    // UNIT LOCKS (Atomic per-physical-unit reservation lock documents for transaction safety)
+    match /unit_locks/{unitId} {
+      allow read: if true;
+      allow create, update: if isEligibleRenter() || isSuperAdmin() || isTenantOperator(request.resource.data.tenantId);
       allow delete: if isSuperAdmin();
     }
 

@@ -2,6 +2,7 @@ import {
   collection,
   query,
   where,
+  getDoc,
   getDocs,
   runTransaction,
   doc,
@@ -27,6 +28,20 @@ export interface AvailabilitySlot {
   endDate: Timestamp;
   bufferEndDate: Timestamp;
   bookingStatus: BookingStatus;
+}
+
+export interface UnitLockSlot {
+  bookingId: string;
+  startDate: Timestamp;
+  endDate: Timestamp;
+  bufferEndDate: Timestamp;
+}
+
+export interface UnitLockDoc {
+  tenantId: string;
+  unitId: string;
+  slots: UnitLockSlot[];
+  updatedAt: Timestamp;
 }
 
 /**
@@ -132,34 +147,74 @@ export async function allocateAndCreateBooking(
     throw new Error('Firestore is not initialized.');
   }
   const firestore = db;
+  const reqBufferEnd = new Date(endDate.getTime() + bufferHours * 60 * 60 * 1000);
+  const uniqueEqIds = Array.from(new Set(requestedEquipmentIds));
+  const availableMap = await getAvailableUnits(
+    tenantId,
+    uniqueEqIds,
+    startDate,
+    endDate,
+    bufferHours
+  );
+
+  const allocatedUnits: EquipmentUnit[] = [];
+  const usedUnitIds = new Set<string>();
+
+  for (const eqId of requestedEquipmentIds) {
+    const candidate = (availableMap[eqId] || []).find((u) => !usedUnitIds.has(u.id));
+    if (!candidate) {
+      throw new Error(`Insufficient stock for equipment ID: ${eqId} in the selected date range.`);
+    }
+    usedUnitIds.add(candidate.id);
+    allocatedUnits.push(candidate);
+  }
 
   return await runTransaction(firestore, async (tx) => {
-    const uniqueEqIds = Array.from(new Set(requestedEquipmentIds));
-    const availableMap = await getAvailableUnits(
-      tenantId,
-      uniqueEqIds,
-      startDate,
-      endDate,
-      bufferHours
-    );
-
-    const allocatedUnits: EquipmentUnit[] = [];
-    const usedUnitIds = new Set<string>();
-
-    for (const eqId of requestedEquipmentIds) {
-      const candidate = (availableMap[eqId] || []).find((u) => !usedUnitIds.has(u.id));
-      if (!candidate) {
-        throw new Error(`Insufficient stock for equipment ID: ${eqId} in the selected date range.`);
-      }
-      usedUnitIds.add(candidate.id);
-      allocatedUnits.push(candidate);
-    }
-
     const newBookingRef = doc(collection(firestore, 'bookings'));
     const bookingPayload = buildBookingPayload(allocatedUnits);
+    const slotRef = doc(firestore, 'availability_slots', newBookingRef.id);
+
+    // Read every unit_locks/{unitId} document inside the transaction BEFORE any writes
+    const lockEntries: Array<{
+      unit: EquipmentUnit;
+      lockRef: ReturnType<typeof doc>;
+      activeSlots: UnitLockSlot[];
+    }> = [];
+
+    const staleCutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+
+    for (const unit of allocatedUnits) {
+      const lockRef = doc(firestore, 'unit_locks', unit.id);
+      const lockSnap = await tx.get(lockRef);
+      const existingSlots: UnitLockSlot[] = lockSnap.exists()
+        ? ((lockSnap.data() as Partial<UnitLockDoc>).slots ?? [])
+        : [];
+
+      const activeSlots = existingSlots.filter(
+        (s) => s.bufferEndDate?.toMillis && s.bufferEndDate.toMillis() > staleCutoffMs
+      );
+
+      const conflict = activeSlots.find((s) =>
+        isOverlapping(startDate, reqBufferEnd, s.startDate.toDate(), s.bufferEndDate.toDate())
+      );
+      if (conflict) {
+        throw new Error(
+          `Unit ${unit.serialNumber} was just reserved by another renter. Please re-check availability and try again.`
+        );
+      }
+
+      lockEntries.push({ unit, lockRef, activeSlots });
+    }
+
+    const newLockSlot: UnitLockSlot = {
+      bookingId: newBookingRef.id,
+      startDate: bookingPayload.startDate,
+      endDate: bookingPayload.endDate,
+      bufferEndDate: bookingPayload.bufferEndDate,
+    };
+
     tx.set(newBookingRef, bookingPayload);
 
-    const slotRef = doc(firestore, 'availability_slots', newBookingRef.id);
     const slotPayload: AvailabilitySlot = {
       tenantId,
       bookingId: newBookingRef.id,
@@ -171,27 +226,76 @@ export async function allocateAndCreateBooking(
     };
     tx.set(slotRef, slotPayload);
 
+    const nowTs = Timestamp.now();
+    for (const entry of lockEntries) {
+      tx.set(entry.lockRef, {
+        tenantId,
+        unitId: entry.unit.id,
+        slots: [...entry.activeSlots, newLockSlot],
+        updatedAt: nowTs,
+      } satisfies UnitLockDoc);
+    }
+
     return newBookingRef.id;
   });
 }
 
 /**
  * Keeps the PII-free availability slot lock synchronized when an admin cancels,
- * confirms, dispatches, or completes a booking.
+ * confirms, dispatches, or completes a booking, and cleans up atomic unit_locks.
  */
 export async function syncAvailabilitySlotStatus(
   bookingId: string,
-  bookingStatus: BookingStatus
+  bookingStatus: BookingStatus,
+  unitIds?: string[]
 ): Promise<void> {
   if (!db) return;
+  const firestore = db;
   try {
     await setDoc(
-      doc(db, 'availability_slots', bookingId),
+      doc(firestore, 'availability_slots', bookingId),
       { bookingStatus },
       { merge: true }
     );
   } catch (error) {
     console.warn('Could not sync availability slot status:', error);
+  }
+
+  if (bookingStatus === 'cancelled' || bookingStatus === 'completed') {
+    try {
+      let targetUnitIds = unitIds;
+      if (!targetUnitIds || targetUnitIds.length === 0) {
+        const slotSnap = await getDoc(doc(firestore, 'availability_slots', bookingId));
+        if (slotSnap.exists()) {
+          targetUnitIds = (slotSnap.data() as Partial<AvailabilitySlot>).unitIds ?? [];
+        }
+      }
+
+      if (targetUnitIds && targetUnitIds.length > 0) {
+        for (const unitId of targetUnitIds) {
+          const lockRef = doc(firestore, 'unit_locks', unitId);
+          await runTransaction(firestore, async (tx) => {
+            const lockSnap = await tx.get(lockRef);
+            if (!lockSnap.exists()) return;
+            const data = lockSnap.data() as UnitLockDoc;
+            const remaining = (data.slots ?? []).filter((s) => s.bookingId !== bookingId);
+            tx.set(
+              lockRef,
+              {
+                ...data,
+                slots: remaining,
+                updatedAt: Timestamp.now(),
+              },
+              { merge: true }
+            );
+          }).catch(() => {
+            // Ignore missing or unpermitted legacy lock docs
+          });
+        }
+      }
+    } catch {
+      // Silent fallback for legacy bookings without unit_locks
+    }
   }
 }
 
