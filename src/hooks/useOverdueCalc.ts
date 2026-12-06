@@ -24,8 +24,7 @@ export function calculateOverdueFine(
   const graceDeadline = new Date(endDate.getTime() + effectiveGraceMinutes * 60 * 1000);
 
   if (
-    booking.bookingStatus === 'completed' ||
-    booking.bookingStatus === 'cancelled' ||
+    (booking.bookingStatus !== 'active_rent' && booking.bookingStatus !== 'overdue') ||
     now <= graceDeadline
   ) {
     return {

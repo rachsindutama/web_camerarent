@@ -151,7 +151,8 @@ service cloud.firestore {
         isTenantOperator(resource.data.tenantId) ||
         get(/databases/$(database)/documents/bookings/$(resource.data.bookingId)).data.userId == request.auth.uid
       );
-      allow write: if isSuperAdmin() || isTenantOperator(request.resource.data.tenantId);
+      allow create, update: if isSuperAdmin() || isTenantOperator(request.resource.data.tenantId);
+      allow delete: if isSuperAdmin() || isTenantAdmin(resource.data.tenantId);
     }
 
     // TRANSACTIONS (Immutable for branch ops; Superadmin may restore/reset)

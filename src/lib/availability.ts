@@ -261,7 +261,11 @@ export async function syncAvailabilitySlotStatus(
     console.warn('Could not sync availability slot status:', error);
   }
 
-  if (bookingStatus === 'cancelled' || bookingStatus === 'completed') {
+  if (
+    bookingStatus === 'cancelled' ||
+    bookingStatus === 'completed' ||
+    bookingStatus === 'pending_settlement'
+  ) {
     try {
       let targetUnitIds = unitIds;
       if (!targetUnitIds || targetUnitIds.length === 0) {

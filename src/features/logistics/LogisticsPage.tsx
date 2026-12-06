@@ -24,7 +24,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '@/lib/firebase';
-import { getBookingPaymentSummary, resolveBookingPaymentMethod } from '@/lib/bookingPayments';
+import {
+  getBookingPaymentSummary,
+  getEffectiveBookingStatus,
+  resolveBookingPaymentMethod,
+} from '@/lib/bookingPayments';
 import { buildGoogleMapsDirectionUrl } from '@/lib/geo';
 import { formatDateTime } from '@/lib/utils';
 import { useAuth } from '@/hooks/useAuth';
@@ -194,7 +198,8 @@ export function LogisticsPage() {
 
   const handleAssignCourier = async (booking: Booking) => {
     if (!db) return;
-    if (booking.bookingStatus === 'completed') {
+    const effectiveStatus = getEffectiveBookingStatus(booking);
+    if (effectiveStatus === 'completed' || effectiveStatus === 'pending_settlement') {
       toast.info(
         tx(
           'Booking is already completed. Courier cannot be changed.',
@@ -240,7 +245,8 @@ export function LogisticsPage() {
 
   const handleAdvanceStatus = async (booking: Booking, nextStatus: CourierStatus) => {
     if (!db) return;
-    if (booking.bookingStatus === 'completed') {
+    const effectiveStatus = getEffectiveBookingStatus(booking);
+    if (effectiveStatus === 'completed' || effectiveStatus === 'pending_settlement') {
       toast.info(
         tx(
           'This booking is completed. Logistics checkpoints are locked.',
@@ -367,13 +373,15 @@ export function LogisticsPage() {
       ) : (
         <div className="space-y-4">
           {deliveries.map((booking) => {
-            const isCompleted = booking.bookingStatus === 'completed';
+            const paySummary = getBookingPaymentSummary(booking);
+            const effectiveStatus = getEffectiveBookingStatus(booking, paySummary);
+            const isCompleted =
+              effectiveStatus === 'completed' || effectiveStatus === 'pending_settlement';
             const currentStatus: CourierStatus = isCompleted
               ? 'returned'
               : booking.courierStatus ?? 'pending_dispatch';
             const currentIdx = courierSteps.findIndex((s) => s.key === currentStatus);
             const nextStep = courierSteps[currentIdx + 1];
-            const paySummary = getBookingPaymentSummary(booking);
             const isZeroPaid = paySummary.verifiedAmount <= 0 && !paySummary.isBaseFullyPaid;
             const hasRemainingBalance = !isZeroPaid && !paySummary.isBaseFullyPaid && !isCompleted;
             const activeSelectedId =
@@ -404,7 +412,7 @@ export function LogisticsPage() {
                       <CardTitle className="font-mono text-xs font-semibold text-zinc-950">
                         {booking.invoiceNumber}
                       </CardTitle>
-                      <StatusBadge status={booking.bookingStatus} />
+                      <StatusBadge status={effectiveStatus} />
                       {hasRemainingBalance ? (
                         <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-800">
                           {tx(

@@ -17,6 +17,7 @@ export type StatusVariant =
   | 'waiting_verification'
   | 'confirmed'
   | 'active_rent'
+  | 'pending_settlement'
   | 'completed'
   | 'cancelled'
   | 'active'
@@ -49,6 +50,12 @@ const STATUS_MAP: Record<StatusVariant, StatusStyle> = {
   waiting_verification: { labelEn: 'Waiting Verification', labelId: 'Menunggu Verifikasi', badgeClass: NEUTRAL_BADGE, dotClass: 'bg-amber-500' },
   confirmed: { labelEn: 'Confirmed', labelId: 'Dikonfirmasi', badgeClass: NEUTRAL_BADGE, dotClass: 'bg-zinc-900' },
   active_rent: { labelEn: 'Active Rent', labelId: 'Sedang Disewa', badgeClass: NEUTRAL_BADGE, dotClass: 'bg-zinc-900' },
+  pending_settlement: {
+    labelEn: 'Pending Settlement',
+    labelId: 'Menunggu Pelunasan',
+    badgeClass: 'border-amber-300/80 bg-amber-50 text-amber-900',
+    dotClass: 'bg-amber-500',
+  },
   completed: { labelEn: 'Completed', labelId: 'Selesai', badgeClass: NEUTRAL_BADGE, dotClass: 'bg-emerald-500' },
   cancelled: { labelEn: 'Cancelled', labelId: 'Dibatalkan', badgeClass: 'border-border bg-muted text-muted-foreground', dotClass: 'bg-zinc-400' },
   active: { labelEn: 'Active', labelId: 'Aktif', badgeClass: NEUTRAL_BADGE, dotClass: 'bg-emerald-500' },

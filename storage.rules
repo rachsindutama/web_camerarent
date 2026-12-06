@@ -9,6 +9,11 @@ service firebase.storage {
         && request.resource.size < 5 * 1024 * 1024
         && request.resource.contentType.matches('image/.*');
     }
+    function isImageUnder10MB() {
+      return request.resource != null
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
 
     // KYC documents: owner-scoped writes; signed-in reads (tokenized URLs shared via protected Firestore docs)
     match /kyc/{uid}/{allPaths=**} {
@@ -31,7 +36,8 @@ service firebase.storage {
     // Pre-rental & post-rental inspection photos
     match /inspections/{bookingId}/{allPaths=**} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && isImageUnder5MB();
+      allow create, update: if isSignedIn() && isImageUnder10MB();
+      allow delete: if isSignedIn();
     }
 
     // Equipment catalog thumbnails & product photos (public-read for storefront & catalog)

@@ -84,5 +84,49 @@ describe('tier pricing and overdue fine calculations', () => {
     expect(premiumGraceRes.effectiveGraceMinutes).toBe(120);
     expect(premiumGraceRes.estimatedFine).toBe(0);
   });
+
+  it('accrues overdue fine only on active_rent and overdue statuses, not confirmed/pending/completed/cancelled', () => {
+    const endDate = Timestamp.fromDate(new Date('2026-12-01T18:00:00Z'));
+    const checkNow = new Date('2026-12-01T22:00:00Z'); // 3 hours past 60m grace
+    const tenant = { overdueGraceMinutes: 60, overdueHourlyRatePercent: 10 };
+    const items: Booking['items'] = [
+      {
+        unitId: 'u1',
+        equipmentId: 'e1',
+        equipmentName: 'Sony a7 IV',
+        serialNumber: 'SN-A7IV-01',
+        dailyRate: 450_000,
+      },
+    ];
+
+    const nonActiveStatuses: Booking['bookingStatus'][] = [
+      'pending_payment',
+      'waiting_verification',
+      'confirmed',
+      'pending_settlement',
+      'completed',
+      'cancelled',
+    ];
+    for (const status of nonActiveStatuses) {
+      const res = calculateOverdueFine(
+        { endDate, items, bookingStatus: status, membershipTier: 'basic' },
+        tenant,
+        checkNow
+      );
+      expect(res.isOverdue).toBe(false);
+      expect(res.estimatedFine).toBe(0);
+    }
+
+    for (const status of ['active_rent', 'overdue'] as const) {
+      const res = calculateOverdueFine(
+        { endDate, items, bookingStatus: status, membershipTier: 'basic' },
+        tenant,
+        checkNow
+      );
+      expect(res.isOverdue).toBe(true);
+      expect(res.billableLateHours).toBe(3);
+      expect(res.estimatedFine).toBe(135_000);
+    }
+  });
 });
 

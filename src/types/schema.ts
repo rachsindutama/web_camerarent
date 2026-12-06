@@ -19,6 +19,7 @@ export type BookingStatus =
   | 'confirmed'
   | 'active_rent'
   | 'overdue'
+  | 'pending_settlement'
   | 'completed'
   | 'cancelled';
 export type PaymentStatus =

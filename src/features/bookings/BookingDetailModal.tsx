@@ -23,7 +23,11 @@ import {
 } from 'lucide-react';
 import { db } from '@/lib/firebase';
 import { calculateRentalDays } from '@/lib/availability';
-import { getBookingPaymentSummary } from '@/lib/bookingPayments';
+import {
+  getBookingPaymentSummary,
+  getEffectiveBookingStatus,
+  getEffectivePaymentStatus,
+} from '@/lib/bookingPayments';
 import { buildGoogleMapsDirectionUrl } from '@/lib/geo';
 import { generateHandoverPdf } from '@/lib/handoverPdf';
 import { generateInvoicePdf } from '@/lib/invoicePdf';
@@ -107,7 +111,10 @@ export function BookingDetailModal({
     open &&
       db &&
       booking &&
-      (booking.damageFine > 0 || Boolean(booking.damagedUnitId) || booking.bookingStatus === 'completed')
+      (booking.damageFine > 0 ||
+        Boolean(booking.damagedUnitId) ||
+        booking.bookingStatus === 'completed' ||
+        booking.bookingStatus === 'pending_settlement')
   );
 
   const { data: damageReports = [] } = useQuery<DamageReport[]>({
@@ -135,6 +142,23 @@ export function BookingDetailModal({
     booking.returnedAt ? booking.returnedAt.toDate() : new Date()
   );
   const paymentSummary = getBookingPaymentSummary(booking);
+  const effectiveBookingStatus = getEffectiveBookingStatus(booking, paymentSummary);
+  const effectivePaymentStatus = getEffectivePaymentStatus(booking, paymentSummary);
+  const totalFines = (booking.overdueFine || 0) + (booking.damageFine || 0);
+  const paidBeyondBase = Math.max(0, paymentSummary.verifiedAmount - paymentSummary.baseTotal);
+  const depositDeductedForFines =
+    booking.deposit > 0 && totalFines > 0
+      ? Math.min(booking.deposit, Math.max(0, totalFines - paidBeyondBase))
+      : 0;
+  const showDepositDeductionInstallmentRow =
+    depositDeductedForFines > 0 &&
+    (effectiveBookingStatus === 'completed' || effectiveBookingStatus === 'pending_settlement');
+  const unbilledOverdue =
+    booking.overdueFine === 0 && liveOverdue.isOverdue ? liveOverdue.estimatedFine : 0;
+  const displayedTotal = booking.totalAmount + unbilledOverdue;
+  const displayedRemaining = Math.max(0, displayedTotal - paymentSummary.verifiedAmount);
+  const totalInstallmentRows =
+    paymentSummary.payments.length + (showDepositDeductionInstallmentRow ? 1 : 0);
 
   const damageByUnitId: Record<string, DamageReport[]> = {};
   damageReports.forEach((rep) => {
@@ -163,15 +187,15 @@ export function BookingDetailModal({
               <DialogTitle className="font-mono text-base font-semibold tracking-tight text-zinc-950">
                 {booking.invoiceNumber}
               </DialogTitle>
-              <StatusBadge status={booking.bookingStatus} />
+              <StatusBadge status={effectiveBookingStatus} />
               {paymentSummary.hasUnresolvedRejection ? (
                 <StatusBadge status="payment_rejected" />
-              ) : booking.paymentStatus === 'partial_paid' ? (
+              ) : effectivePaymentStatus === 'partial_paid' ? (
                 <StatusBadge status="partial_paid" />
               ) : null}
               {booking.membershipTier ? <MembershipBadge tier={booking.membershipTier} /> : null}
               <span className="rounded border border-zinc-200 bg-white px-2 py-0.5 font-mono text-[10px] font-medium uppercase text-zinc-600">
-                PAY: {paymentSummary.hasUnresolvedRejection ? 'REJECTED' : booking.paymentStatus}
+                PAY: {paymentSummary.hasUnresolvedRejection ? 'REJECTED' : effectivePaymentStatus}
               </span>
             </div>
             <DialogDescription className="mt-1 font-mono text-[11px] text-zinc-500">
@@ -560,7 +584,8 @@ export function BookingDetailModal({
                       )}
                     </p>
                   </div>
-                ) : booking.bookingStatus === 'completed' ? (
+                ) : effectiveBookingStatus === 'completed' ||
+                  effectiveBookingStatus === 'pending_settlement' ? (
                   <div className="rounded border border-emerald-200 bg-emerald-50/70 px-2.5 py-2">
                     <p className="font-mono text-[9px] font-semibold uppercase text-emerald-700">
                       {tx('Gear Returned', 'Barang Dikembalikan')}
@@ -706,25 +731,42 @@ export function BookingDetailModal({
                       <CurrencyText amount={booking.deposit} />
                     </div>
                     {booking.overdueFine > 0 ? (
-                      <div className="flex justify-between text-red-700">
+                      <div className="flex items-center justify-between gap-2 text-red-700">
                         <span>{tx('Overdue Fine', 'Denda Keterlambatan')}</span>
-                        <CurrencyText amount={booking.overdueFine} />
+                        <CurrencyText
+                          amount={booking.overdueFine}
+                          className="shrink-0 whitespace-nowrap"
+                        />
                       </div>
-                    ) : liveOverdue.isOverdue ? (
-                      <div className="flex justify-between text-red-700">
+                    ) : unbilledOverdue > 0 ? (
+                      <div className="flex items-center justify-between gap-2 text-red-700">
                         <span>
                           {tx(
                             `Est. Overdue Fine (+${liveOverdue.billableLateHours}h)`,
-                            `Estimasi Denda Telat (+${liveOverdue.billableLateHours} jam)`
+                            `Est. Denda Telat (+${liveOverdue.billableLateHours} jam)`
                           )}
                         </span>
-                        <CurrencyText amount={liveOverdue.estimatedFine} />
+                        <CurrencyText
+                          amount={unbilledOverdue}
+                          className="shrink-0 whitespace-nowrap"
+                        />
                       </div>
                     ) : null}
                     {booking.damageFine > 0 ? (
-                      <div className="flex justify-between text-red-700">
+                      <div className="flex items-center justify-between gap-2 text-red-700">
                         <span>{tx('Damage Fine', 'Denda Kerusakan')}</span>
-                        <CurrencyText amount={booking.damageFine} />
+                        <CurrencyText
+                          amount={booking.damageFine}
+                          className="shrink-0 whitespace-nowrap"
+                        />
+                      </div>
+                    ) : null}
+                    {depositDeductedForFines > 0 ? (
+                      <div className="flex items-center justify-between gap-2 text-emerald-700">
+                        <span>{tx('Deducted from Deposit (Fine)', 'Potong Deposit (Denda)')}</span>
+                        <span className="shrink-0 whitespace-nowrap font-mono tabular-nums">
+                          - <CurrencyText amount={depositDeductedForFines} />
+                        </span>
                       </div>
                     ) : null}
                   </div>
@@ -732,42 +774,38 @@ export function BookingDetailModal({
 
                 <div className="space-y-2.5">
                   <Separator />
-                  <div className="flex items-center justify-between text-sm font-semibold text-zinc-950">
+                  <div className="flex items-center justify-between gap-2 text-sm font-semibold text-zinc-950">
                     <span>{tx('Total Payable', 'Total Tagihan')}</span>
-                    <CurrencyText amount={booking.totalAmount} />
+                    <CurrencyText
+                      amount={displayedTotal}
+                      className="shrink-0 whitespace-nowrap"
+                    />
                   </div>
 
-                  {paymentSummary.payments.length > 0 ||
-                  (paymentSummary.verifiedAmount > 0 && !paymentSummary.isFullyPaid) ? (
-                    <div className="space-y-1 rounded border border-zinc-200 bg-zinc-50/70 px-2.5 py-2 text-[11px]">
-                      <div className="flex items-center justify-between text-emerald-700">
-                        <span>{tx('Verified Paid', 'Terverifikasi')}</span>
-                        <CurrencyText
-                          amount={paymentSummary.verifiedAmount}
-                          className="font-semibold"
-                        />
-                      </div>
-                      {paymentSummary.pendingAmount > 0 ? (
-                        <div className="flex items-center justify-between text-amber-700">
-                          <span>{tx('Pending Verification', 'Menunggu Verifikasi')}</span>
-                          <CurrencyText
-                            amount={paymentSummary.pendingAmount}
-                            className="font-medium"
-                          />
-                        </div>
-                      ) : null}
-                      <div className="flex items-center justify-between border-t border-zinc-200 pt-1 font-semibold text-zinc-900">
-                        <span>{tx('Remaining Balance', 'Sisa Tagihan')}</span>
-                        <CurrencyText amount={paymentSummary.remainingAmount} />
-                      </div>
+                  {paymentSummary.pendingAmount > 0 ? (
+                    <div className="flex items-center justify-between gap-2 text-xs text-amber-700">
+                      <span>{tx('Pending Verification', 'Menunggu Verifikasi')}</span>
+                      <CurrencyText
+                        amount={paymentSummary.pendingAmount}
+                        className="shrink-0 whitespace-nowrap font-medium"
+                      />
+                    </div>
+                  ) : null}
+                  {displayedRemaining > 0 ? (
+                    <div className="flex items-center justify-between gap-2 text-xs font-semibold text-amber-700">
+                      <span>{tx('Remaining Balance', 'Sisa Tagihan')}</span>
+                      <CurrencyText
+                        amount={displayedRemaining}
+                        className="shrink-0 whitespace-nowrap"
+                      />
                     </div>
                   ) : null}
 
-                  {paymentSummary.payments.length > 0 ? (
+                  {totalInstallmentRows > 0 ? (
                     <div className="space-y-1.5 pt-1">
                       <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                         {tx('Payment Installments', 'Riwayat Termin Pembayaran')} (
-                        {paymentSummary.payments.length})
+                        {totalInstallmentRows})
                       </p>
                       <div className="divide-y divide-zinc-100 rounded border border-zinc-200 bg-white">
                         {paymentSummary.payments.map((tranche) => {
@@ -886,6 +924,42 @@ export function BookingDetailModal({
                             </div>
                           );
                         })}
+                        {showDepositDeductionInstallmentRow ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 bg-zinc-50/70 px-2.5 py-2 text-[11px]">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium text-zinc-900">
+                                  {booking.overdueFine > 0 && booking.damageFine > 0
+                                    ? tx(
+                                        'Deposit Deduction — Overdue & Damage Fine',
+                                        'Potong Deposit — Denda Overdue & Kerusakan'
+                                      )
+                                    : booking.damageFine > 0
+                                      ? tx(
+                                          'Deposit Deduction — Damage Fine',
+                                          'Potong Deposit — Denda Kerusakan'
+                                        )
+                                      : tx(
+                                          'Deposit Deduction — Overdue Fine',
+                                          'Potong Deposit — Denda Keterlambatan'
+                                        )}
+                                </span>
+                                <span className="rounded border border-zinc-300 bg-white px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-zinc-700">
+                                  {tx('Deposit Deducted', 'Potong Deposit')}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 font-mono text-[10px] text-zinc-500">
+                                <CurrencyText
+                                  amount={depositDeductedForFines}
+                                  className="font-semibold text-zinc-800"
+                                />
+                                {booking.returnedAt
+                                  ? ` · ${formatDateTime(booking.returnedAt)}`
+                                  : ''}
+                              </p>
+                            </div>
+                          </div>
+                        ) : null}
                       </div>
                     </div>
                   ) : booking.paymentProofUrl ? (
@@ -919,11 +993,15 @@ export function BookingDetailModal({
 
           {/* Sticky Footer */}
           {(() => {
-            const hasBast = ['confirmed', 'active_rent', 'overdue', 'completed'].includes(
-              booking.bookingStatus
-            );
+            const hasBast = [
+              'confirmed',
+              'active_rent',
+              'overdue',
+              'pending_settlement',
+              'completed',
+            ].includes(effectiveBookingStatus);
             return (
-              <div className="flex shrink-0 items-center justify-between gap-3 border-t border-zinc-200 bg-white px-6 py-3">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-zinc-200 bg-white px-6 py-3">
                 {/* Left: Documents */}
                 <div className="flex items-center">
                   {hasBast ? (
@@ -995,7 +1073,7 @@ export function BookingDetailModal({
                 </div>
 
                 {/* Right: Primary & Secondary Actions */}
-                <div className="flex items-center justify-end gap-2">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   {footerActions ?? (
                     <Button
                       type="button"

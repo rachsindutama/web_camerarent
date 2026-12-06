@@ -17,6 +17,7 @@ import {
   Banknote,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
@@ -28,6 +29,8 @@ import {
   ShieldAlert,
   Store,
   Truck,
+  Upload,
+  X,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -54,6 +57,8 @@ import { BookingDetailModal } from '@/features/bookings/BookingDetailModal';
 import {
   computeNextPaymentStatus,
   getBookingPaymentSummary,
+  getEffectiveBookingStatus,
+  getEffectivePaymentStatus,
   resolveBookingPaymentMethod,
   suggestPaymentStageName,
 } from '@/lib/bookingPayments';
@@ -69,6 +74,13 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import {
   Dialog,
   DialogContent,
@@ -103,8 +115,140 @@ import type {
 } from '@/types/schema';
 
 const PAGE_SIZE = 10;
+const MAX_INSPECTION_IMAGE_BYTES = 10 * 1024 * 1024;
 
 type BookingsTabFilter = 'all' | BookingStatus | 'damage_reports';
+
+interface QueuedPhoto {
+  id: string;
+  file: File;
+  previewUrl: string;
+}
+
+function revokeQueuedPhotos(items: QueuedPhoto[]): void {
+  items.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+}
+
+async function uploadInspectionPhotos(
+  bookingId: string,
+  folder: 'damage' | 'handover',
+  items: QueuedPhoto[]
+): Promise<string[]> {
+  if (items.length === 0) return [];
+  if (!storage) {
+    throw new Error('Firebase Storage is not initialized.');
+  }
+  const timestamp = Date.now();
+  const urls: string[] = [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    const safeName = item.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storageRef = ref(
+      storage,
+      `inspections/${bookingId}/${folder}/${timestamp}_${idx}_${safeName}`
+    );
+    await uploadBytes(storageRef, item.file, {
+      contentType: item.file.type || 'image/jpeg',
+    });
+    urls.push(await getDownloadURL(storageRef));
+  }
+  return urls;
+}
+
+function InspectionPhotoUploader({
+  label,
+  chooseLabel,
+  hintLabel,
+  existingUrls = [],
+  queuedPhotos,
+  disabled,
+  onFilesSelected,
+  onRemoveExisting,
+  onRemoveQueued,
+}: {
+  label: string;
+  chooseLabel: string;
+  hintLabel: string;
+  existingUrls?: string[];
+  queuedPhotos: QueuedPhoto[];
+  disabled: boolean;
+  onFilesSelected: (files: FileList | null) => void;
+  onRemoveExisting?: (index: number) => void;
+  onRemoveQueued: (id: string) => void;
+}) {
+  const totalCount = existingUrls.length + queuedPhotos.length;
+
+  return (
+    <div className="space-y-2">
+      <Label>{label}</Label>
+      <label
+        className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded-md border border-dashed border-zinc-300 bg-zinc-50/70 px-4 py-3 text-center transition-colors hover:border-zinc-400 hover:bg-zinc-100/70 ${
+          disabled ? 'pointer-events-none opacity-60' : ''
+        }`}
+      >
+        <Upload className="h-4 w-4 text-zinc-500" strokeWidth={1.5} />
+        <span className="text-xs font-medium text-zinc-800">{chooseLabel}</span>
+        <span className="font-mono text-[10px] text-zinc-500">{hintLabel}</span>
+        <input
+          type="file"
+          accept="image/*"
+          multiple
+          disabled={disabled}
+          className="hidden"
+          onChange={(e) => {
+            onFilesSelected(e.target.files);
+            e.target.value = '';
+          }}
+        />
+      </label>
+
+      {totalCount > 0 ? (
+        <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+          {existingUrls.map((url, idx) => (
+            <div
+              key={`${url}-${idx}`}
+              className="group relative overflow-hidden rounded border border-zinc-200 bg-zinc-100"
+            >
+              <img src={url} alt="" className="h-20 w-full rounded border object-cover" />
+              {onRemoveExisting ? (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onRemoveExisting(idx)}
+                  aria-label="Remove photo"
+                  className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-900/80 text-white transition-opacity hover:bg-zinc-900 disabled:opacity-50"
+                >
+                  <X className="h-3 w-3" strokeWidth={2} />
+                </button>
+              ) : null}
+            </div>
+          ))}
+          {queuedPhotos.map((item) => (
+            <div
+              key={item.id}
+              className="group relative overflow-hidden rounded border border-zinc-200 bg-zinc-100"
+            >
+              <img
+                src={item.previewUrl}
+                alt={item.file.name}
+                className="h-20 w-full rounded border object-cover"
+              />
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onRemoveQueued(item.id)}
+                aria-label="Remove photo"
+                className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-900/80 text-white transition-opacity hover:bg-zinc-900 disabled:opacity-50"
+              >
+                <X className="h-3 w-3" strokeWidth={2} />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function formatCompactDate(ts: Timestamp): string {
   return ts.toDate().toLocaleDateString('en-GB', {
@@ -150,6 +294,7 @@ export function AdminBookingsPage() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const expiredSweepIdsRef = useRef<Set<string>>(new Set());
   const confirmedSweepIdsRef = useRef<Set<string>>(new Set());
+  const reconcileSettlementSweepIdsRef = useRef<Set<string>>(new Set());
   const [searchParams, setSearchParams] = useSearchParams();
   const autoOpenedBookingIdRef = useRef<string | null>(null);
 
@@ -158,7 +303,8 @@ export function AdminBookingsPage() {
   const [handoverNotes, setHandoverNotes] = useState(
     'Sensor clean, shutter count verified, all batteries charged 100%, lens elements scratch-free.'
   );
-  const [handoverPhotosText, setHandoverPhotosText] = useState('');
+  const [handoverExistingPhotos, setHandoverExistingPhotos] = useState<string[]>([]);
+  const [handoverPhotoFiles, setHandoverPhotoFiles] = useState<QueuedPhoto[]>([]);
   const [savingHandover, setSavingHandover] = useState(false);
 
   // Post-rental multi-unit damage assessment dialog (triggered from Booking Detail Modal)
@@ -170,19 +316,15 @@ export function AdminBookingsPage() {
     >
   >({});
   const [damageIncludeOverdue, setDamageIncludeOverdue] = useState(true);
-  const [damagePaymentMethod, setDamagePaymentMethod] =
-    useState<Transaction['paymentMethod']>('bank_transfer');
-  const [damagePhotosText, setDamagePhotosText] = useState('');
+  const [damagePhotoFiles, setDamagePhotoFiles] = useState<QueuedPhoto[]>([]);
   const [savingDamage, setSavingDamage] = useState(false);
 
-  // Overdue fine modal (configurable amount & payment method)
+  // Overdue fine modal (configurable fine amount added to balance)
   const [overdueTarget, setOverdueTarget] = useState<{
     booking: Booking;
     fineAmount: number;
   } | null>(null);
   const [overdueAmountInput, setOverdueAmountInput] = useState('');
-  const [overdueMethod, setOverdueMethod] =
-    useState<Transaction['paymentMethod']>('bank_transfer');
   const [savingOverdue, setSavingOverdue] = useState(false);
 
   // Cancel booking with DP/payment refund policy dialog
@@ -212,8 +354,13 @@ export function AdminBookingsPage() {
   const [directPayProofUrl, setDirectPayProofUrl] = useState('');
   const [savingDirectPay, setSavingDirectPay] = useState(false);
 
-  // Incomplete courier return confirmation (G2)
-  const [cleanReturnConfirmTarget, setCleanReturnConfirmTarget] = useState<Booking | null>(null);
+  // Late return / incomplete courier return confirmation
+  const [cleanReturnConfirmTarget, setCleanReturnConfirmTarget] = useState<{
+    booking: Booking;
+    incompleteCourier: boolean;
+    overdueHours: number;
+    estimatedOverdueFine: number;
+  } | null>(null);
 
   // Superadmin status rollback modal (G1)
   const [rollbackTarget, setRollbackTarget] = useState<Booking | null>(null);
@@ -342,6 +489,34 @@ export function AdminBookingsPage() {
   }, [bookings, queryClient]);
 
   useEffect(() => {
+    if (!db) return;
+    const firestore = db;
+    const toDemote = bookings.filter((b) => {
+      if (reconcileSettlementSweepIdsRef.current.has(b.id)) return false;
+      if (b.bookingStatus !== 'completed') return false;
+      const summary = getBookingPaymentSummary(b);
+      return !summary.isFullyPaid && summary.remainingAmount > 0;
+    });
+    if (toDemote.length === 0) return;
+
+    toDemote.forEach((b) => reconcileSettlementSweepIdsRef.current.add(b.id));
+    void Promise.all(
+      toDemote.map(async (b) => {
+        const summary = getBookingPaymentSummary(b);
+        await updateDoc(doc(firestore, 'bookings', b.id), {
+          bookingStatus: 'pending_settlement',
+          paymentStatus: getEffectivePaymentStatus(b, summary),
+        });
+        await syncAvailabilitySlotStatus(b.id, 'pending_settlement');
+      })
+    ).then(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['bookings'] });
+      await queryClient.invalidateQueries({ queryKey: ['availability'] });
+      await queryClient.invalidateQueries({ queryKey: ['sidebar-badges'] });
+    });
+  }, [bookings, queryClient]);
+
+  useEffect(() => {
     const openId = searchParams.get('open');
     if (!openId || bookings.length === 0 || autoOpenedBookingIdRef.current === openId) return;
     const target = bookings.find((b) => b.id === openId);
@@ -355,8 +530,10 @@ export function AdminBookingsPage() {
   }, [bookings, searchParams, setSearchParams]);
 
   const isWaitingPaymentVerification = (b: Booking) =>
-    b.bookingStatus === 'waiting_verification' ||
-    (b.bookingStatus === 'pending_payment' && b.paymentStatus === 'waiting_verification');
+    b.bookingStatus !== 'cancelled' &&
+    (b.bookingStatus === 'waiting_verification' ||
+      b.paymentStatus === 'waiting_verification' ||
+      getBookingPaymentSummary(b).hasPendingInstallments);
 
   const counts = useMemo(() => {
     const map: Record<BookingStatus, number> = {
@@ -365,14 +542,21 @@ export function AdminBookingsPage() {
       confirmed: 0,
       active_rent: 0,
       overdue: 0,
+      pending_settlement: 0,
       completed: 0,
       cancelled: 0,
     };
     bookings.forEach((b) => {
-      if (isWaitingPaymentVerification(b)) {
+      const effectiveStatus = getEffectiveBookingStatus(b);
+      const waiting = isWaitingPaymentVerification(b);
+      if (waiting) {
         map.waiting_verification += 1;
-      } else {
-        map[b.bookingStatus] = (map[b.bookingStatus] ?? 0) + 1;
+      }
+      if (
+        effectiveStatus !== 'waiting_verification' &&
+        !(effectiveStatus === 'pending_payment' && waiting)
+      ) {
+        map[effectiveStatus] = (map[effectiveStatus] ?? 0) + 1;
       }
     });
     return map;
@@ -382,13 +566,14 @@ export function AdminBookingsPage() {
     if (statusFilter === 'damage_reports') return [];
     const q = search.trim().toLowerCase();
     return bookings.filter((b) => {
+      const effectiveStatus = getEffectiveBookingStatus(b);
       if (statusFilter === 'waiting_verification') {
         if (!isWaitingPaymentVerification(b)) return false;
       } else if (statusFilter === 'pending_payment') {
-        if (b.bookingStatus !== 'pending_payment' || b.paymentStatus === 'waiting_verification') {
+        if (effectiveStatus !== 'pending_payment' || isWaitingPaymentVerification(b)) {
           return false;
         }
-      } else if (statusFilter !== 'all' && b.bookingStatus !== statusFilter) {
+      } else if (statusFilter !== 'all' && effectiveStatus !== statusFilter) {
         return false;
       }
       if (!q) return true;
@@ -471,6 +656,11 @@ export function AdminBookingsPage() {
     );
     const deltaDeposit = Math.max(0, newDepositCovered - prevDepositCovered);
 
+    const baseTotal = rentalPortion + booking.deposit;
+    const prevFineCovered = Math.max(0, prevVerifiedAmount - baseTotal);
+    const newFineCovered = Math.max(0, newVerifiedAmount - baseTotal);
+    const deltaFine = Math.max(0, newFineCovered - prevFineCovered);
+
     if (deltaRental > 0) {
       await addDoc(collection(db, 'transactions'), {
         tenantId: booking.tenantId,
@@ -500,6 +690,72 @@ export function AdminBookingsPage() {
         createdAt: Timestamp.now(),
       });
     }
+
+    if (deltaFine > 0) {
+      const existingTxSnap = await getDocs(
+        query(collection(db, 'transactions'), where('bookingId', '==', booking.id))
+      );
+      let loggedOverdue = 0;
+      let loggedDamage = 0;
+      for (const txDoc of existingTxSnap.docs) {
+        const data = txDoc.data() as Partial<Transaction>;
+        const amt = Math.max(0, Number(data.amount) || 0);
+        if (data.type === 'overdue_fine') loggedOverdue += amt;
+        if (data.type === 'damage_fine') loggedDamage += amt;
+      }
+      const unloggedOverdue = Math.max(0, (booking.overdueFine || 0) - loggedOverdue);
+      const unloggedDamage = Math.max(0, (booking.damageFine || 0) - loggedDamage);
+
+      let remainingFineDelta = deltaFine;
+      const prefersDamageFirst =
+        stageLabel.toLowerCase().includes('damage') ||
+        stageLabel.toLowerCase().includes('kerusakan');
+
+      const takeOverdue = () => {
+        const amt = Math.min(remainingFineDelta, unloggedOverdue);
+        remainingFineDelta = Math.max(0, remainingFineDelta - amt);
+        return amt;
+      };
+      const takeDamage = () => {
+        const amt = Math.min(remainingFineDelta, unloggedDamage);
+        remainingFineDelta = Math.max(0, remainingFineDelta - amt);
+        return amt;
+      };
+
+      const preDamage = prefersDamageFirst ? takeDamage() : 0;
+      const overdueToLog = takeOverdue();
+      const damageToLog = prefersDamageFirst ? preDamage : takeDamage();
+
+      if (overdueToLog > 0) {
+        await addDoc(collection(db, 'transactions'), {
+          tenantId: booking.tenantId,
+          bookingId: booking.id,
+          type: 'overdue_fine',
+          category: 'revenue',
+          amount: overdueToLog,
+          paymentMethod,
+          ...(proofUrl ? { proofUrl } : {}),
+          notes: `${stageLabel} — ${booking.invoiceNumber}`,
+          verifiedBy: userProfile.uid,
+          createdAt: Timestamp.now(),
+        });
+      }
+
+      if (damageToLog > 0) {
+        await addDoc(collection(db, 'transactions'), {
+          tenantId: booking.tenantId,
+          bookingId: booking.id,
+          type: 'damage_fine',
+          category: 'revenue',
+          amount: damageToLog,
+          paymentMethod,
+          ...(proofUrl ? { proofUrl } : {}),
+          notes: `${stageLabel} — ${booking.invoiceNumber}`,
+          verifiedBy: userProfile.uid,
+          createdAt: Timestamp.now(),
+        });
+      }
+    }
   };
 
   const handleVerifyInstallment = async (booking: Booking, payment: BookingPayment) => {
@@ -527,6 +783,10 @@ export function AdminBookingsPage() {
         hasVerifiedPayment &&
         (booking.bookingStatus === 'pending_payment' ||
           booking.bookingStatus === 'waiting_verification');
+      const shouldComplete =
+        isNowPaid &&
+        (booking.bookingStatus === 'pending_settlement' ||
+          (booking.bookingStatus === 'completed' && !prevSummary.isFullyPaid));
 
       await updateDoc(doc(db, 'bookings', booking.id), {
         payments: nextPayments,
@@ -534,11 +794,15 @@ export function AdminBookingsPage() {
         paymentStatus: nextPaymentStatus,
         ...(shouldConfirm
           ? { bookingStatus: 'confirmed', paidAt: booking.paidAt ?? Timestamp.now() }
-          : {}),
+          : shouldComplete
+            ? { bookingStatus: 'completed' }
+            : {}),
       });
 
       if (shouldConfirm) {
         await syncAvailabilitySlotStatus(booking.id, 'confirmed');
+      } else if (shouldComplete) {
+        await syncAvailabilitySlotStatus(booking.id, 'completed');
       }
 
       await logVerifiedPaymentDelta(
@@ -546,19 +810,30 @@ export function AdminBookingsPage() {
         prevSummary.verifiedAmount,
         newVerifiedAmount,
         payment.stageName,
-        payment.proofUrl
+        payment.proofUrl,
+        payment.paymentMethod ?? 'bank_transfer'
       );
 
       await invalidateAllBookingQueries();
       toast.success(
         isNowPaid
-          ? tx(
-              `${payment.stageName} verified — ${booking.invoiceNumber} is now Paid & Confirmed.`,
-              `${payment.stageName} terverifikasi — ${booking.invoiceNumber} Lunas & Dikonfirmasi.`
-            )
+          ? shouldConfirm
+            ? tx(
+                `${payment.stageName} verified — ${booking.invoiceNumber} is now Paid & Confirmed.`,
+                `${payment.stageName} terverifikasi — ${booking.invoiceNumber} Lunas & Dikonfirmasi.`
+              )
+            : shouldComplete
+              ? tx(
+                  `${payment.stageName} verified — ${booking.invoiceNumber} is now Paid & Completed.`,
+                  `${payment.stageName} terverifikasi — ${booking.invoiceNumber} kini Lunas & Selesai.`
+                )
+              : tx(
+                  `${payment.stageName} verified — ${booking.invoiceNumber} is now Paid in Full.`,
+                  `${payment.stageName} terverifikasi — ${booking.invoiceNumber} kini Lunas.`
+                )
           : tx(
-              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) verified & booking confirmed. Remaining Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due before completion.`,
-              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) terverifikasi & booking dikonfirmasi. Sisa Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
+              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) verified. Remaining Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due.`,
+              `${payment.stageName} (Rp ${payment.amount.toLocaleString('id-ID')}) terverifikasi. Sisa tagihan Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`
             )
       );
     } catch (error) {
@@ -650,6 +925,10 @@ export function AdminBookingsPage() {
         hasVerifiedPayment &&
         (directPayTarget.bookingStatus === 'pending_payment' ||
           directPayTarget.bookingStatus === 'waiting_verification');
+      const shouldComplete =
+        isNowPaid &&
+        (directPayTarget.bookingStatus === 'pending_settlement' ||
+          (directPayTarget.bookingStatus === 'completed' && !prevSummary.isFullyPaid));
 
       await updateDoc(doc(db, 'bookings', directPayTarget.id), {
         payments: nextPayments,
@@ -660,11 +939,15 @@ export function AdminBookingsPage() {
           : {}),
         ...(shouldConfirm
           ? { bookingStatus: 'confirmed', paidAt: directPayTarget.paidAt ?? nowTs }
-          : {}),
+          : shouldComplete
+            ? { bookingStatus: 'completed' }
+            : {}),
       });
 
       if (shouldConfirm) {
         await syncAvailabilitySlotStatus(directPayTarget.id, 'confirmed');
+      } else if (shouldComplete) {
+        await syncAvailabilitySlotStatus(directPayTarget.id, 'completed');
       }
 
       await logVerifiedPaymentDelta(
@@ -679,13 +962,23 @@ export function AdminBookingsPage() {
       await invalidateAllBookingQueries();
       toast.success(
         isNowPaid
-          ? tx(
-              `${stageName} recorded — ${directPayTarget.invoiceNumber} is now Paid & Confirmed.`,
-              `${stageName} dicatat — ${directPayTarget.invoiceNumber} kini Lunas & Dikonfirmasi.`
-            )
+          ? shouldConfirm
+            ? tx(
+                `${stageName} recorded — ${directPayTarget.invoiceNumber} is now Paid & Confirmed.`,
+                `${stageName} dicatat — ${directPayTarget.invoiceNumber} kini Lunas & Dikonfirmasi.`
+              )
+            : shouldComplete
+              ? tx(
+                  `${stageName} recorded — ${directPayTarget.invoiceNumber} is now Paid & Completed.`,
+                  `${stageName} dicatat — ${directPayTarget.invoiceNumber} kini Lunas & Selesai.`
+                )
+              : tx(
+                  `${stageName} recorded — ${directPayTarget.invoiceNumber} is now Paid in Full.`,
+                  `${stageName} dicatat — ${directPayTarget.invoiceNumber} kini Lunas.`
+                )
           : tx(
-              `${stageName} (Rp ${amount.toLocaleString('id-ID')}) recorded${shouldConfirm ? ' & booking confirmed' : ''}. Remaining Rp ${Math.max(0, directPayTarget.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due before completion.`,
-              `${stageName} (Rp ${amount.toLocaleString('id-ID')}) dicatat${shouldConfirm ? ' & booking dikonfirmasi' : ''}. Sisa Rp ${Math.max(0, directPayTarget.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
+              `${stageName} (Rp ${amount.toLocaleString('id-ID')}) recorded${shouldConfirm ? ' & booking confirmed' : ''}. Remaining Rp ${Math.max(0, directPayTarget.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due.`,
+              `${stageName} (Rp ${amount.toLocaleString('id-ID')}) dicatat${shouldConfirm ? ' & booking dikonfirmasi' : ''}. Sisa tagihan Rp ${Math.max(0, directPayTarget.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`
             )
       );
       setDirectPayTarget(null);
@@ -772,36 +1065,62 @@ export function AdminBookingsPage() {
           .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
         const nextPaymentStatus = computeNextPaymentStatus(booking.totalAmount, updatedPayments);
         const isNowPaid = nextPaymentStatus === 'paid';
-        const shouldConfirm = newVerifiedAmount > 0;
+        const shouldConfirm =
+          newVerifiedAmount > 0 &&
+          (booking.bookingStatus === 'pending_payment' ||
+            booking.bookingStatus === 'waiting_verification');
+        const shouldComplete =
+          isNowPaid &&
+          (booking.bookingStatus === 'pending_settlement' ||
+            (booking.bookingStatus === 'completed' && !prevSummary.isFullyPaid));
 
         await updateDoc(doc(db, 'bookings', booking.id), {
           payments: updatedPayments,
           amountPaid: newVerifiedAmount,
           paymentStatus: nextPaymentStatus,
-          ...(shouldConfirm ? { bookingStatus: 'confirmed', paidAt: booking.paidAt ?? nowTs } : {}),
+          ...(shouldConfirm
+            ? { bookingStatus: 'confirmed', paidAt: booking.paidAt ?? nowTs }
+            : shouldComplete
+              ? { bookingStatus: 'completed' }
+              : {}),
         });
         if (shouldConfirm) {
           await syncAvailabilitySlotStatus(booking.id, 'confirmed');
+        } else if (shouldComplete) {
+          await syncAvailabilitySlotStatus(booking.id, 'completed');
         }
 
+        const firstVerifiedPending = booking.payments.find((p) => p.status === 'waiting_verification');
         await logVerifiedPaymentDelta(
           booking,
           prevSummary.verifiedAmount,
           newVerifiedAmount,
-          isNowPaid ? tx('Full Settlement', 'Pelunasan') : tx('Partial Payment', 'Pembayaran Sebagian'),
-          booking.paymentProofUrl
+          firstVerifiedPending?.stageName ??
+            (isNowPaid ? tx('Full Settlement', 'Pelunasan') : tx('Partial Payment', 'Pembayaran Sebagian')),
+          firstVerifiedPending?.proofUrl ?? booking.paymentProofUrl,
+          firstVerifiedPending?.paymentMethod ?? 'bank_transfer'
         );
 
         await invalidateAllBookingQueries();
         toast.success(
           isNowPaid
-            ? tx(
-                `${booking.invoiceNumber} confirmed. Revenue & Deposit Liability logged.`,
-                `${booking.invoiceNumber} dikonfirmasi. Pendapatan & Deposit tercatat ke Buku Kas.`
-              )
+            ? shouldConfirm
+              ? tx(
+                  `${booking.invoiceNumber} confirmed. Revenue & Deposit Liability logged.`,
+                  `${booking.invoiceNumber} dikonfirmasi. Pendapatan & Deposit tercatat ke Buku Kas.`
+                )
+              : shouldComplete
+                ? tx(
+                    `${booking.invoiceNumber} payment verified & order marked Completed.`,
+                    `Pembayaran ${booking.invoiceNumber} terverifikasi & pesanan kini Selesai.`
+                  )
+                : tx(
+                    `${booking.invoiceNumber} payment verified & settled.`,
+                    `Pembayaran ${booking.invoiceNumber} terverifikasi & lunas.`
+                  )
             : tx(
-                `DP / installment verified & ${booking.invoiceNumber} confirmed. Remaining balance Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due before completion.`,
-                `DP / termin terverifikasi & ${booking.invoiceNumber} dikonfirmasi. Sisa Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} wajib dilunasi sebelum selesai.`
+                `Payment verified${shouldConfirm ? ` & ${booking.invoiceNumber} confirmed` : ''}. Remaining balance Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')} due.`,
+                `Pembayaran terverifikasi${shouldConfirm ? ` & ${booking.invoiceNumber} dikonfirmasi` : ''}. Sisa tagihan Rp ${Math.max(0, booking.totalAmount - newVerifiedAmount).toLocaleString('id-ID')}.`
               )
         );
       } catch (error) {
@@ -916,23 +1235,66 @@ export function AdminBookingsPage() {
     }
   };
 
+  const queueImageFiles = (files: FileList | null, onAdd: (items: QueuedPhoto[]) => void) => {
+    if (!files || files.length === 0) return;
+    const valid: QueuedPhoto[] = [];
+    let rejectedCount = 0;
+    Array.from(files).forEach((file) => {
+      if (!file.type.startsWith('image/') || file.size >= MAX_INSPECTION_IMAGE_BYTES) {
+        rejectedCount += 1;
+        return;
+      }
+      valid.push({
+        id: crypto.randomUUID(),
+        file,
+        previewUrl: URL.createObjectURL(file),
+      });
+    });
+    if (rejectedCount > 0) {
+      toast.error(
+        tx(
+          `${rejectedCount} file(s) skipped — only image files under 10 MB are allowed.`,
+          `${rejectedCount} file dilewati — hanya file gambar di bawah 10 MB yang diizinkan.`
+        )
+      );
+    }
+    if (valid.length > 0) {
+      onAdd(valid);
+    }
+  };
+
+  const closeHandoverDialog = () => {
+    setHandoverTarget(null);
+    setHandoverExistingPhotos([]);
+    setHandoverPhotoFiles((prev) => {
+      revokeQueuedPhotos(prev);
+      return [];
+    });
+  };
+
   const openPreRentalHandover = (booking: Booking) => {
     setHandoverTarget(booking);
     setHandoverNotes(
       booking.preRentalChecklist?.notes ??
         'Sensor clean, shutter count verified, all batteries charged 100%, optical elements clear.'
     );
-    setHandoverPhotosText((booking.preRentalChecklist?.photos ?? []).join('\n'));
+    setHandoverExistingPhotos(booking.preRentalChecklist?.photos ?? []);
+    setHandoverPhotoFiles((prev) => {
+      revokeQueuedPhotos(prev);
+      return [];
+    });
   };
 
   const handleSavePreRental = async (dispatchActiveRent: boolean) => {
     if (!handoverTarget) return;
     setSavingHandover(true);
     try {
-      const photos = handoverPhotosText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const uploadedUrls = await uploadInspectionPhotos(
+        handoverTarget.id,
+        'handover',
+        handoverPhotoFiles
+      );
+      const photos = [...handoverExistingPhotos, ...uploadedUrls];
       await savePreRentalChecklistOp(handoverTarget, {
         notes: handoverNotes,
         photos,
@@ -950,7 +1312,7 @@ export function AdminBookingsPage() {
               `Checklist pra-sewa disimpan untuk ${handoverTarget.invoiceNumber}.`
             )
       );
-      setHandoverTarget(null);
+      closeHandoverDialog();
     } catch (error) {
       console.error('Pre-rental handover error:', error);
       toast.error(
@@ -966,7 +1328,6 @@ export function AdminBookingsPage() {
   const openOverdueDialog = (booking: Booking, fineAmount: number) => {
     setOverdueTarget({ booking, fineAmount });
     setOverdueAmountInput(String(Math.max(0, Math.round(fineAmount))));
-    setOverdueMethod(resolveBookingPaymentMethod(booking));
   };
 
   const handleConfirmApplyOverdueFine = async () => {
@@ -975,15 +1336,13 @@ export function AdminBookingsPage() {
     setSavingOverdue(true);
     setBusyId(overdueTarget.booking.id);
     try {
-      await applyOverdueFineOp(
-        overdueTarget.booking,
-        fineAmount,
-        userProfile.uid,
-        overdueMethod
-      );
+      await applyOverdueFineOp(overdueTarget.booking, fineAmount);
       await invalidateAllBookingQueries();
       toast.success(
-        tx('Booking flagged OVERDUE and fine recorded.', 'Booking ditandai OVERDUE dan denda tercatat.')
+        tx(
+          'Booking flagged OVERDUE and fine added to Remaining Balance.',
+          'Booking ditandai OVERDUE dan denda ditambahkan ke Sisa Tagihan.'
+        )
       );
       setOverdueTarget(null);
     } catch (error) {
@@ -995,28 +1354,40 @@ export function AdminBookingsPage() {
     }
   };
 
-  const executeCleanReturn = async (booking: Booking) => {
+  const executeCleanReturn = async (
+    booking: Booking,
+    options?: { waiveOverdueFine?: boolean }
+  ) => {
     const bookingTenant = tenantById[booking.tenantId] ?? activeTenant;
     if (!userProfile || !bookingTenant) return;
     setBusyId(booking.id);
     try {
-      const { finalOverdueFine } = await completeCleanReturnOp(
-        booking,
-        bookingTenant,
-        userProfile.uid
-      );
+      const { finalOverdueFine, bookingStatus, extraOverdueDue } =
+        await completeCleanReturnOp(booking, bookingTenant, userProfile.uid, {
+          waiveOverdueFine: options?.waiveOverdueFine,
+        });
       await invalidateAllBookingQueries();
       setCleanReturnConfirmTarget(null);
       toast.success(
-        finalOverdueFine > 0
+        bookingStatus === 'pending_settlement'
           ? tx(
-              `${booking.invoiceNumber} completed with overdue fine Rp ${finalOverdueFine.toLocaleString('id-ID')} posted to Cash Flow.`,
-              `${booking.invoiceNumber} selesai dengan denda telat Rp ${finalOverdueFine.toLocaleString('id-ID')} & tercatat ke Buku Kas.`
+              `${booking.invoiceNumber} gear returned — status Pending Settlement (Rp ${extraOverdueDue.toLocaleString('id-ID')} overdue fine remaining).`,
+              `Alat ${booking.invoiceNumber} kembali — status Menunggu Pelunasan (sisa denda Rp ${extraOverdueDue.toLocaleString('id-ID')}).`
             )
-          : tx(
-              `${booking.invoiceNumber} completed. Units returned to available & deposit refunded.`,
-              `${booking.invoiceNumber} selesai. Unit kembali tersedia & deposit direfund.`
-            )
+          : options?.waiveOverdueFine
+            ? tx(
+                `${booking.invoiceNumber} completed without overdue fine.`,
+                `${booking.invoiceNumber} selesai tanpa denda keterlambatan.`
+              )
+            : finalOverdueFine > 0
+              ? tx(
+                  `${booking.invoiceNumber} completed with overdue fine Rp ${finalOverdueFine.toLocaleString('id-ID')} posted to Cash Flow.`,
+                  `${booking.invoiceNumber} selesai dengan denda telat Rp ${finalOverdueFine.toLocaleString('id-ID')} & tercatat ke Buku Kas.`
+                )
+              : tx(
+                  `${booking.invoiceNumber} completed. Units returned to available & deposit refunded.`,
+                  `${booking.invoiceNumber} selesai. Unit kembali tersedia & deposit direfund.`
+                )
       );
     } catch (error) {
       console.error('Clean return error:', error);
@@ -1031,11 +1402,18 @@ export function AdminBookingsPage() {
   };
 
   const handleCleanReturn = (booking: Booking) => {
-    if (booking.logisticsType === 'delivery' && booking.courierStatus !== 'returned') {
-      setCleanReturnConfirmTarget(booking);
-      return;
-    }
-    void executeCleanReturn(booking);
+    const bookingTenant = tenantById[booking.tenantId] ?? activeTenant ?? null;
+    const overdueCalc = calculateOverdueFine(booking, bookingTenant);
+    const hasUnappliedOverdue = overdueCalc.isOverdue && booking.overdueFine === 0;
+    const incompleteCourier =
+      booking.logisticsType === 'delivery' && booking.courierStatus !== 'returned';
+
+    setCleanReturnConfirmTarget({
+      booking,
+      incompleteCourier,
+      overdueHours: hasUnappliedOverdue ? overdueCalc.billableLateHours : 0,
+      estimatedOverdueFine: hasUnappliedOverdue ? overdueCalc.estimatedFine : 0,
+    });
   };
 
   const openRollbackDialog = (booking: Booking) => {
@@ -1046,8 +1424,11 @@ export function AdminBookingsPage() {
     setRollbackCourierStatus('pickup_scheduled');
     setRollbackCleanupTx(
       booking.bookingStatus === 'completed' ||
+        booking.bookingStatus === 'pending_settlement' ||
         booking.bookingStatus === 'cancelled' ||
-        booking.bookingStatus === 'overdue'
+        booking.bookingStatus === 'overdue' ||
+        booking.damageFine > 0 ||
+        booking.overdueFine > 0
     );
     setRollbackReason('');
   };
@@ -1088,6 +1469,14 @@ export function AdminBookingsPage() {
     }
   };
 
+  const closeDamageDialog = () => {
+    setDamageTarget(null);
+    setDamagePhotoFiles((prev) => {
+      revokeQueuedPhotos(prev);
+      return [];
+    });
+  };
+
   const openDamageAssessment = (booking: Booking) => {
     setDamageTarget(booking);
     const initial: Record<
@@ -1104,8 +1493,10 @@ export function AdminBookingsPage() {
     });
     setDamageEntries(initial);
     setDamageIncludeOverdue(true);
-    setDamagePaymentMethod(resolveBookingPaymentMethod(booking));
-    setDamagePhotosText('');
+    setDamagePhotoFiles((prev) => {
+      revokeQueuedPhotos(prev);
+      return [];
+    });
   };
 
   const handleSubmitDamageReport = async () => {
@@ -1134,30 +1525,35 @@ export function AdminBookingsPage() {
 
     setSavingDamage(true);
     try {
-      const evidencePhotos = damagePhotosText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const evidencePhotos = await uploadInspectionPhotos(
+        damageTarget.id,
+        'damage',
+        damagePhotoFiles
+      );
       const damageTenant = tenantById[damageTarget.tenantId] ?? activeTenant ?? null;
-      await submitDamageReportOp(
+      const { extraFineAmount } = await submitDamageReportOp(
         damageTarget,
         damageTenant,
         {
           entries: selectedEntries,
           evidencePhotos,
           includeOverdueFine: damageIncludeOverdue,
-          paymentMethod: damagePaymentMethod,
         },
         userProfile.uid
       );
       await invalidateAllBookingQueries();
       toast.success(
-        tx(
-          `${selectedEntries.length} damage report(s) filed, unit(s) moved to maintenance, and ledger updated.`,
-          `${selectedEntries.length} laporan kerusakan dicatat, unit dipindah ke maintenance, dan Buku Kas diperbarui.`
-        )
+        extraFineAmount > 0
+          ? tx(
+              `${selectedEntries.length} damage report(s) saved & added to Remaining Balance (Rp ${extraFineAmount.toLocaleString('id-ID')}). Settle payment before completing booking.`,
+              `${selectedEntries.length} laporan kerusakan disimpan & masuk ke Sisa Tagihan (Rp ${extraFineAmount.toLocaleString('id-ID')}). Lunasi tagihan sebelum menyelesaikan booking.`
+            )
+          : tx(
+              `${selectedEntries.length} damage report(s) saved and affected unit(s) marked maintenance.`,
+              `${selectedEntries.length} laporan kerusakan disimpan dan unit terdampak ditandai maintenance.`
+            )
       );
-      setDamageTarget(null);
+      closeDamageDialog();
     } catch (error) {
       console.error('Damage report error:', error);
       toast.error(
@@ -1234,6 +1630,16 @@ export function AdminBookingsPage() {
           </TabsTrigger>
           <TabsTrigger value="overdue" className="text-xs">
             {tx('Overdue', 'Telat')} ({counts.overdue})
+          </TabsTrigger>
+          <TabsTrigger
+            value="pending_settlement"
+            className={
+              counts.pending_settlement > 0
+                ? 'text-xs text-amber-700 data-[state=active]:text-amber-700'
+                : 'text-xs'
+            }
+          >
+            {tx('Settlement', 'Pelunasan')} ({counts.pending_settlement})
           </TabsTrigger>
           <TabsTrigger value="completed" className="text-xs">
             {tx('Completed', 'Selesai')} ({counts.completed})
@@ -1343,15 +1749,16 @@ export function AdminBookingsPage() {
                 const branch = tenantById[b.tenantId];
                 const firstItem = b.items[0];
                 const extraCount = Math.max(0, b.items.length - 1);
-                const canVerify =
+                const canCancel =
                   b.bookingStatus === 'pending_payment' ||
                   b.bookingStatus === 'waiting_verification';
                 const paySummary = getBookingPaymentSummary(b);
                 const canVerifyNow =
-                  canVerify &&
+                  b.bookingStatus !== 'cancelled' &&
                   (paySummary.payments.length > 0
                     ? paySummary.hasPendingInstallments
                     : b.paymentStatus === 'waiting_verification');
+                const effectivePayStatus = getEffectivePaymentStatus(b, paySummary);
                 const expiry = getPaymentExpiryInfo(b, settings.paymentExpiryHours, nowMs);
 
                 return (
@@ -1459,14 +1866,14 @@ export function AdminBookingsPage() {
 
                     <TableCell className="whitespace-nowrap py-3">
                       <div className="flex flex-col items-start gap-1">
-                        <StatusBadge status={b.bookingStatus} />
+                        <StatusBadge status={getEffectiveBookingStatus(b, paySummary)} />
                         {paySummary.hasUnresolvedRejection ? (
                           <span className="font-mono text-[10px] font-semibold text-red-600">
                             {tx('Payment Rejected', 'Pembayaran Ditolak')}
                           </span>
                         ) : (
                           <span className="font-mono text-[10px] text-zinc-400">
-                            {formatPaymentLabel(b.paymentStatus, tx)}
+                            {formatPaymentLabel(effectivePayStatus, tx)}
                             {b.bookingStatus === 'confirmed' && b.preRentalChecklist?.confirmedByUserAt
                               ? ` · ${tx('QC OK', 'QC OK')}`
                               : ''}
@@ -1503,7 +1910,7 @@ export function AdminBookingsPage() {
                             {tx('Verify', 'Verifikasi')}
                           </Button>
                         ) : null}
-                        {canVerify ? (
+                        {canCancel ? (
                           <Button
                             size="icon"
                             variant="ghost"
@@ -1515,9 +1922,7 @@ export function AdminBookingsPage() {
                             <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </Button>
                         ) : null}
-                        {b.bookingStatus !== 'cancelled' &&
-                        b.bookingStatus !== 'completed' &&
-                        paySummary.remainingAmount > 0 ? (
+                        {b.bookingStatus !== 'cancelled' && paySummary.remainingAmount > 0 ? (
                           <Button
                             size="icon"
                             variant="outline"
@@ -1625,11 +2030,20 @@ export function AdminBookingsPage() {
           selectedBooking?.bookingStatus === 'pending_payment' ||
           selectedBooking?.bookingStatus === 'waiting_verification';
         const canVerifySelectedNow =
-          Boolean(canVerify && selectedBooking && selectedPaySummary) &&
+          Boolean(selectedBooking && selectedBooking.bookingStatus !== 'cancelled' && selectedPaySummary) &&
           ((selectedPaySummary?.payments.length ?? 0) > 0
             ? Boolean(selectedPaySummary?.hasPendingInstallments)
             : selectedBooking?.paymentStatus === 'waiting_verification');
-        const hasUnpaidBase = Boolean(selectedPaySummary && !selectedPaySummary.isBaseFullyPaid);
+        const billedFines =
+          (selectedBooking?.overdueFine || 0) + (selectedBooking?.damageFine || 0);
+        const requiredPaidToComplete =
+          (selectedPaySummary?.baseTotal ?? 0) +
+          Math.max(0, billedFines - (selectedBooking?.deposit ?? 0));
+        const unpaidToComplete = Math.max(
+          0,
+          requiredPaidToComplete - (selectedPaySummary?.verifiedAmount ?? 0)
+        );
+        const hasUnpaidToComplete = unpaidToComplete > 0;
         const hasAnyPayment = Boolean(
           selectedPaySummary &&
             (selectedPaySummary.verifiedAmount > 0 || selectedPaySummary.isBaseFullyPaid)
@@ -1638,7 +2052,6 @@ export function AdminBookingsPage() {
           selectedBooking &&
             selectedPaySummary &&
             selectedBooking.bookingStatus !== 'cancelled' &&
-            selectedBooking.bookingStatus !== 'completed' &&
             selectedPaySummary.remainingAmount > 0
         );
         const isConfirmed = selectedBooking?.bookingStatus === 'confirmed';
@@ -1660,13 +2073,56 @@ export function AdminBookingsPage() {
         const rollbackTargets =
           isSuperAdmin && selectedBooking ? getAllowedRollbackTargets(selectedBooking) : [];
 
+        const canFlagOverdue = Boolean(
+          isActiveOrOverdue &&
+            overdueCalc?.isOverdue &&
+            selectedBooking?.bookingStatus !== 'overdue'
+        );
+        const canReportDamage = Boolean(isActiveOrOverdue);
+        const canCancelBooking = Boolean(canVerify);
+        const canRollback = Boolean(isSuperAdmin && rollbackTargets.length > 0);
+
+        const primaryAction: 'verify' | 'handover' | 'complete' | 'record_payment' | null =
+          canVerifySelectedNow
+            ? 'verify'
+            : isReadyForHandover && hasAnyPayment
+              ? 'handover'
+              : isActiveOrOverdue && !hasUnpaidToComplete
+                ? 'complete'
+                : canRecordDirectPayment
+                  ? 'record_payment'
+                  : null;
+
+        const showRecordInMenu = Boolean(
+          canRecordDirectPayment && primaryAction !== 'record_payment'
+        );
+        const showHandoverInMenu = Boolean(
+          isReadyForHandover && hasAnyPayment && primaryAction !== 'handover'
+        );
+        const showFlagOverdueInMenu = canFlagOverdue;
+        const showReportDamageInMenu = canReportDamage;
+        const showCompleteDisabledInMenu = Boolean(isActiveOrOverdue && hasUnpaidToComplete);
+        const showCancelInMenu = canCancelBooking;
+        const showRollbackInMenu = canRollback;
+        const hasOtherItemsBeforeRollback =
+          showRecordInMenu ||
+          showHandoverInMenu ||
+          showFlagOverdueInMenu ||
+          showReportDamageInMenu ||
+          showCompleteDisabledInMenu ||
+          showCancelInMenu;
+        const menuItemCount = [
+          showRecordInMenu,
+          showHandoverInMenu,
+          showFlagOverdueInMenu,
+          showReportDamageInMenu,
+          showCompleteDisabledInMenu,
+          showCancelInMenu,
+          showRollbackInMenu,
+        ].filter(Boolean).length;
+
         const hasActions = Boolean(
-          selectedBooking &&
-            (canVerify ||
-              canRecordDirectPayment ||
-              isReadyForHandover ||
-              isActiveOrOverdue ||
-              rollbackTargets.length > 0)
+          selectedBooking && (primaryAction !== null || menuItemCount > 0)
         );
 
         return (
@@ -1682,135 +2138,147 @@ export function AdminBookingsPage() {
             footerActions={
               selectedBooking && hasActions ? (
                 <>
-                  {canVerify ? (
-                    <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-8 whitespace-nowrap text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
-                        disabled={busyId === selectedBooking.id}
-                        onClick={() => openCancelDialog(selectedBooking)}
-                      >
-                        <XCircle className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        {tx('Cancel', 'Batalkan')}
-                      </Button>
-                      {canVerifySelectedNow ? (
-                        <Button
-                          size="sm"
-                          className="h-8 whitespace-nowrap text-xs"
-                          disabled={busyId === selectedBooking.id}
-                          onClick={() => void handleApprovePayment(selectedBooking)}
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          {tx('Verify & Confirm', 'Verifikasi & Konfirmasi')}
-                        </Button>
-                      ) : null}
-                      {canRecordDirectPayment && !isReadyForHandover ? (
-                        <Button
-                          size="sm"
-                          variant={canVerifySelectedNow ? 'outline' : 'default'}
-                          className="h-8 whitespace-nowrap text-xs"
-                          disabled={busyId === selectedBooking.id}
-                          onClick={() => openDirectPaymentDialog(selectedBooking)}
-                        >
-                          <Banknote className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          {tx('Record Payment', 'Catat Pembayaran')}
-                        </Button>
-                      ) : null}
-                    </>
-                  ) : null}
-
-                  {canRecordDirectPayment && (isReadyForHandover || !canVerify) ? (
+                  {primaryAction === null && menuItemCount === 1 && showRollbackInMenu ? (
                     <Button
                       size="sm"
-                      variant={isReadyForHandover ? 'outline' : 'default'}
+                      variant="outline"
+                      className="h-8 whitespace-nowrap bg-white text-xs text-zinc-700"
+                      disabled={busyId === selectedBooking.id}
+                      onClick={() => openRollbackDialog(selectedBooking)}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {tx('Rollback Status', 'Rollback Status')}
+                    </Button>
+                  ) : menuItemCount > 0 ? (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={busyId === selectedBooking.id}
+                          className="h-8 gap-1.5 whitespace-nowrap bg-white text-xs text-zinc-700"
+                        >
+                          {tx('Actions', 'Aksi')}
+                          <ChevronDown className="h-3 w-3 text-zinc-400" strokeWidth={1.75} />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" side="top" className="w-56">
+                        {showRecordInMenu ? (
+                          <DropdownMenuItem
+                            className="cursor-pointer py-2 text-xs text-zinc-700"
+                            onClick={() => openDirectPaymentDialog(selectedBooking)}
+                          >
+                            <Banknote className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx('Record Payment', 'Catat Pembayaran')}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {showHandoverInMenu ? (
+                          <DropdownMenuItem
+                            className="cursor-pointer py-2 text-xs text-zinc-700"
+                            onClick={() => openPreRentalHandover(selectedBooking)}
+                          >
+                            <ClipboardCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {showFlagOverdueInMenu ? (
+                          <DropdownMenuItem
+                            className="cursor-pointer py-2 text-xs text-red-600 focus:text-red-700"
+                            onClick={() =>
+                              openOverdueDialog(selectedBooking, overdueCalc!.estimatedFine)
+                            }
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx('Flag Overdue', 'Tandai Overdue')}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {showReportDamageInMenu ? (
+                          <DropdownMenuItem
+                            className="cursor-pointer py-2 text-xs text-red-600 focus:text-red-700"
+                            onClick={() => openDamageAssessment(selectedBooking)}
+                          >
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx('Report Damage', 'Lapor Kerusakan')}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {showCompleteDisabledInMenu ? (
+                          <DropdownMenuItem disabled className="py-2 text-xs text-zinc-400">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx(
+                              'Complete Return (Settle balance first)',
+                              'Selesaikan (Lunasi tagihan dulu)'
+                            )}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {showCancelInMenu ? (
+                          <DropdownMenuItem
+                            className="cursor-pointer py-2 text-xs text-red-600 focus:text-red-700"
+                            onClick={() => openCancelDialog(selectedBooking)}
+                          >
+                            <XCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx('Cancel Booking', 'Batalkan Booking')}
+                          </DropdownMenuItem>
+                        ) : null}
+                        {showRollbackInMenu && hasOtherItemsBeforeRollback ? (
+                          <DropdownMenuSeparator />
+                        ) : null}
+                        {showRollbackInMenu ? (
+                          <DropdownMenuItem
+                            className="cursor-pointer py-2 text-xs text-zinc-700"
+                            onClick={() => openRollbackDialog(selectedBooking)}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                            {tx('Rollback Status', 'Rollback Status')}
+                          </DropdownMenuItem>
+                        ) : null}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  ) : null}
+
+                  {primaryAction === 'verify' ? (
+                    <Button
+                      size="sm"
+                      className="h-8 whitespace-nowrap text-xs"
+                      disabled={busyId === selectedBooking.id}
+                      onClick={() => void handleApprovePayment(selectedBooking)}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {canVerify
+                        ? tx('Verify & Confirm', 'Verifikasi & Konfirmasi')
+                        : tx('Verify Payment', 'Verifikasi Bayar')}
+                    </Button>
+                  ) : primaryAction === 'handover' ? (
+                    <Button
+                      size="sm"
+                      className="h-8 whitespace-nowrap text-xs"
+                      disabled={busyId === selectedBooking.id}
+                      onClick={() => openPreRentalHandover(selectedBooking)}
+                    >
+                      <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
+                    </Button>
+                  ) : primaryAction === 'complete' ? (
+                    <Button
+                      size="sm"
+                      className="h-8 whitespace-nowrap text-xs"
+                      disabled={busyId === selectedBooking.id}
+                      onClick={() => handleCleanReturn(selectedBooking)}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {(selectedBooking.deposit ?? 0) > 0
+                        ? tx('Return & Refund', 'Kembali & Refund')
+                        : tx('Complete Return', 'Selesaikan')}
+                    </Button>
+                  ) : primaryAction === 'record_payment' ? (
+                    <Button
+                      size="sm"
                       className="h-8 whitespace-nowrap text-xs"
                       disabled={busyId === selectedBooking.id}
                       onClick={() => openDirectPaymentDialog(selectedBooking)}
                     >
                       <Banknote className="h-3.5 w-3.5" strokeWidth={1.5} />
                       {tx('Record Payment', 'Catat Pembayaran')}
-                    </Button>
-                  ) : null}
-
-                  {isReadyForHandover ? (
-                    <Button
-                      size="sm"
-                      className="h-8 whitespace-nowrap text-xs"
-                      disabled={!hasAnyPayment}
-                      onClick={() => openPreRentalHandover(selectedBooking)}
-                    >
-                      <ClipboardCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      {tx('Inspect & Dispatch', 'Inspeksi & Serahkan')}
-                    </Button>
-                  ) : null}
-
-                  {isActiveOrOverdue ? (
-                    <>
-                      {overdueCalc?.isOverdue && selectedBooking.bookingStatus !== 'overdue' ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-8 whitespace-nowrap border-red-200 bg-white text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
-                          disabled={busyId === selectedBooking.id}
-                          onClick={() =>
-                            openOverdueDialog(selectedBooking, overdueCalc.estimatedFine)
-                          }
-                        >
-                          <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          {tx('Flag Overdue', 'Tandai Overdue')}
-                        </Button>
-                      ) : null}
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-8 whitespace-nowrap text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
-                        disabled={busyId === selectedBooking.id || hasUnpaidBase}
-                        title={
-                          hasUnpaidBase
-                            ? tx(
-                                'Settle remaining balance before completing booking',
-                                'Lunasi sisa tagihan terlebih dahulu sebelum menyelesaikan booking'
-                              )
-                            : undefined
-                        }
-                        onClick={() => openDamageAssessment(selectedBooking)}
-                      >
-                        <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        {tx('Report Damage', 'Lapor Kerusakan')}
-                      </Button>
-                      <Button
-                        size="sm"
-                        className="h-8 whitespace-nowrap text-xs"
-                        disabled={busyId === selectedBooking.id || hasUnpaidBase}
-                        title={
-                          hasUnpaidBase
-                            ? tx(
-                                'Settle remaining balance before completing booking',
-                                'Lunasi sisa tagihan terlebih dahulu sebelum menyelesaikan booking'
-                              )
-                            : undefined
-                        }
-                        onClick={() => handleCleanReturn(selectedBooking)}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        {overdueCalc?.isOverdue && selectedBooking.overdueFine === 0
-                          ? tx('Return + Fine', 'Kembali + Denda')
-                          : tx('Return & Refund', 'Kembali & Refund')}
-                      </Button>
-                    </>
-                  ) : null}
-
-                  {isSuperAdmin && rollbackTargets.length > 0 ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-8 whitespace-nowrap border-zinc-300 text-xs text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
-                      disabled={busyId === selectedBooking.id}
-                      onClick={() => openRollbackDialog(selectedBooking)}
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      Rollback
                     </Button>
                   ) : null}
                 </>
@@ -1823,7 +2291,7 @@ export function AdminBookingsPage() {
       {/* Pre-Rental Handover Modal */}
       <Dialog
         open={Boolean(handoverTarget)}
-        onOpenChange={(o) => !o && !savingHandover && setHandoverTarget(null)}
+        onOpenChange={(o) => !o && !savingHandover && closeHandoverDialog()}
       >
         <DialogContent>
           <DialogHeader>
@@ -1850,19 +2318,29 @@ export function AdminBookingsPage() {
                 onChange={(e) => setHandoverNotes(e.target.value)}
               />
             </div>
-            <div className="space-y-1">
-              <Label>
-                {tx(
-                  'Handover Photo URLs (one per line, optional)',
-                  'URL Foto Serah Terima (satu per baris, opsional)'
-                )}
-              </Label>
-              <Textarea
-                placeholder="https://..."
-                value={handoverPhotosText}
-                onChange={(e) => setHandoverPhotosText(e.target.value)}
-              />
-            </div>
+            <InspectionPhotoUploader
+              label={tx('Handover Condition Photos (Optional)', 'Foto Kondisi Serah Terima (Opsional)')}
+              chooseLabel={tx('Choose Photos (Multiple)', 'Pilih Foto Bukti (Bisa Banyak)')}
+              hintLabel={tx('JPG / PNG / WebP · max 10 MB / photo', 'JPG / PNG / WebP · maks. 10 MB / foto')}
+              existingUrls={handoverExistingPhotos}
+              queuedPhotos={handoverPhotoFiles}
+              disabled={savingHandover}
+              onFilesSelected={(files) =>
+                queueImageFiles(files, (items) =>
+                  setHandoverPhotoFiles((prev) => [...prev, ...items])
+                )
+              }
+              onRemoveExisting={(idx) =>
+                setHandoverExistingPhotos((prev) => prev.filter((_, i) => i !== idx))
+              }
+              onRemoveQueued={(id) =>
+                setHandoverPhotoFiles((prev) => {
+                  const target = prev.find((item) => item.id === id);
+                  if (target) URL.revokeObjectURL(target.previewUrl);
+                  return prev.filter((item) => item.id !== id);
+                })
+              }
+            />
           </div>
           <DialogFooter>
             <Button
@@ -1882,7 +2360,7 @@ export function AdminBookingsPage() {
       {/* Post-Rental Multi-Unit Damage + Overdue Assessment Modal */}
       <Dialog
         open={Boolean(damageTarget)}
-        onOpenChange={(o) => !o && !savingDamage && setDamageTarget(null)}
+        onOpenChange={(o) => !o && !savingDamage && closeDamageDialog()}
       >
         <DialogContent className="max-h-[88vh] max-w-2xl overflow-y-auto">
           <DialogHeader>
@@ -1909,13 +2387,25 @@ export function AdminBookingsPage() {
                   const st = damageEntries[item.unitId];
                   return st?.selected ? sum + Math.max(0, Number(st.repairCost) || 0) : sum;
                 }, 0);
-                const combinedFine = totalRepair + assessedOverdue;
-                const deductedFromDeposit = Math.min(combinedFine, damageTarget.deposit);
+                const damagePaySummary = getBookingPaymentSummary(damageTarget);
+                const existingFines =
+                  (damageTarget.overdueFine || 0) + (damageTarget.damageFine || 0);
+                const alreadyPaidForExistingFines = Math.min(
+                  existingFines,
+                  Math.max(0, damagePaySummary.verifiedAmount - damagePaySummary.baseTotal)
+                );
+                const combinedFine =
+                  totalRepair + (damageTarget.damageFine || 0) + assessedOverdue;
+                const uncoveredCombined = Math.max(
+                  0,
+                  combinedFine - alreadyPaidForExistingFines
+                );
+                const deductedFromDeposit = Math.min(uncoveredCombined, damageTarget.deposit);
                 const remainingDepositRefund = Math.max(
                   0,
                   damageTarget.deposit - deductedFromDeposit
                 );
-                const extraFineBilled = Math.max(0, combinedFine - damageTarget.deposit);
+                const extraFineBilled = Math.max(0, uncoveredCombined - deductedFromDeposit);
 
                 return (
                   <div className="space-y-3">
@@ -2092,47 +2582,37 @@ export function AdminBookingsPage() {
                       </div>
                     </div>
 
-                    <div className="space-y-1">
-                      <Label>
+                    {extraFineBilled > 0 ? (
+                      <p className="rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-950">
                         {tx(
-                          'Fine & Refund Settlement Method',
-                          'Metode Pembayaran Denda & Refund'
+                          'Repair cost will be added to Remaining Balance. Booking stays open until settled and completed.',
+                          'Biaya perbaikan akan ditambahkan ke Sisa Tagihan. Booking tetap terbuka sampai dilunasi dan diselesaikan.'
                         )}
-                      </Label>
-                      <Select
-                        value={damagePaymentMethod}
-                        onValueChange={(v) =>
-                          setDamagePaymentMethod(v as Transaction['paymentMethod'])
-                        }
-                      >
-                        <SelectTrigger className="h-8 bg-white text-xs">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="bank_transfer">
-                            {tx('Bank Transfer', 'Transfer Bank')}
-                          </SelectItem>
-                          <SelectItem value="cash">
-                            {tx('Cash', 'Tunai')}
-                          </SelectItem>
-                          <SelectItem value="qris">QRIS</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
+                      </p>
+                    ) : null}
 
-                    <div className="space-y-1">
-                      <Label>
-                        {tx(
-                          'Evidence Photo URLs (one per line, optional)',
-                          'URL Foto Bukti Kerusakan (satu per baris, opsional)'
-                        )}
-                      </Label>
-                      <Textarea
-                        placeholder="https://..."
-                        value={damagePhotosText}
-                        onChange={(e) => setDamagePhotosText(e.target.value)}
-                      />
-                    </div>
+                    <InspectionPhotoUploader
+                      label={tx('Damage Evidence Photos (Optional)', 'Foto Bukti Kerusakan (Opsional)')}
+                      chooseLabel={tx('Choose Photos (Multiple)', 'Pilih Foto Bukti (Bisa Banyak)')}
+                      hintLabel={tx(
+                        'JPG / PNG / WebP · max 10 MB / photo',
+                        'JPG / PNG / WebP · maks. 10 MB / foto'
+                      )}
+                      queuedPhotos={damagePhotoFiles}
+                      disabled={savingDamage}
+                      onFilesSelected={(files) =>
+                        queueImageFiles(files, (items) =>
+                          setDamagePhotoFiles((prev) => [...prev, ...items])
+                        )
+                      }
+                      onRemoveQueued={(id) =>
+                        setDamagePhotoFiles((prev) => {
+                          const target = prev.find((item) => item.id === id);
+                          if (target) URL.revokeObjectURL(target.previewUrl);
+                          return prev.filter((item) => item.id !== id);
+                        })
+                      }
+                    />
                   </div>
                 );
               })()
@@ -2142,7 +2622,7 @@ export function AdminBookingsPage() {
             <Button
               variant="outline"
               disabled={savingDamage}
-              onClick={() => setDamageTarget(null)}
+              onClick={closeDamageDialog}
             >
               {tx('Cancel', 'Batal')}
             </Button>
@@ -2152,8 +2632,8 @@ export function AdminBookingsPage() {
               onClick={() => void handleSubmitDamageReport()}
             >
               {savingDamage
-                ? tx('Submitting...', 'Menyimpan...')
-                : tx('File Damage Report & Settle', 'Simpan Laporan & Selesaikan')}
+                ? tx('Saving...', 'Menyimpan...')
+                : tx('Save Damage Report', 'Simpan Laporan')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -2335,10 +2815,23 @@ export function AdminBookingsPage() {
                     targetSummary.remainingAmount > 0
                       ? targetSummary.remainingAmount
                       : directPayTarget.totalAmount;
+                  const fineStagePresets: string[] = [];
+                  if (directPayTarget.overdueFine > 0 && directPayTarget.damageFine > 0) {
+                    fineStagePresets.push(
+                      tx('Overdue & Damage Fine Settlement', 'Pelunasan Denda Overdue & Kerusakan')
+                    );
+                  }
+                  if (directPayTarget.damageFine > 0) {
+                    fineStagePresets.push(tx('Damage Fine Settlement', 'Pelunasan Denda Kerusakan'));
+                  }
+                  if (directPayTarget.overdueFine > 0) {
+                    fineStagePresets.push(tx('Overdue Fine Settlement', 'Pelunasan Denda Overdue'));
+                  }
                   const stagePresets = [
                     tx('Payment 1 (DP)', 'Pembayaran 1 (DP)'),
                     tx('Payment 2', 'Pembayaran 2'),
                     tx('Final Settlement', 'Pelunasan'),
+                    ...fineStagePresets,
                   ];
                   const dp30Amount = Math.round(directPayTarget.totalAmount * 0.3);
                   const halfAmount = Math.round(maxPayable / 2);
@@ -2573,8 +3066,8 @@ export function AdminBookingsPage() {
             </DialogTitle>
             <DialogDescription>
               {tx(
-                'Confirm the overdue fine amount and settlement payment method before posting to Cash Flow.',
-                'Konfirmasi nominal denda keterlambatan dan metode pembayarannya sebelum dicatat ke Buku Kas.'
+                "Set the overdue fine amount. It will be added to the renter's Remaining Balance and can be settled via Record Payment or renter proof upload.",
+                'Tentukan nominal denda keterlambatan. Denda akan masuk ke Sisa Tagihan dan dilunasi melalui Catat Pembayaran atau unggah bukti penyewa.'
               )}
             </DialogDescription>
           </DialogHeader>
@@ -2588,26 +3081,6 @@ export function AdminBookingsPage() {
                 value={overdueAmountInput}
                 onChange={(e) => setOverdueAmountInput(e.target.value)}
               />
-            </div>
-            <div className="space-y-1">
-              <Label>{tx('Payment Method', 'Metode Pembayaran')}</Label>
-              <Select
-                value={overdueMethod}
-                onValueChange={(v) => setOverdueMethod(v as Transaction['paymentMethod'])}
-              >
-                <SelectTrigger className="h-9 bg-white text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="bank_transfer">
-                    {tx('Bank Transfer', 'Transfer Bank')}
-                  </SelectItem>
-                  <SelectItem value="cash">
-                    {tx('Cash', 'Tunai')}
-                  </SelectItem>
-                  <SelectItem value="qris">QRIS</SelectItem>
-                </SelectContent>
-              </Select>
             </div>
           </div>
           <DialogFooter>
@@ -2679,47 +3152,98 @@ export function AdminBookingsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Incomplete Courier Confirmation Dialog (G2) */}
+      {/* Complete Booking Confirmation Dialog */}
       <Dialog
         open={Boolean(cleanReturnConfirmTarget)}
         onOpenChange={(o) =>
-          !o && busyId !== cleanReturnConfirmTarget?.id && setCleanReturnConfirmTarget(null)
+          !o &&
+          busyId !== cleanReturnConfirmTarget?.booking.id &&
+          setCleanReturnConfirmTarget(null)
         }
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {tx('Confirm Return Before Courier Finish?', 'Selesaikan Sebelum Kurir Kembali?')}
+              {cleanReturnConfirmTarget && cleanReturnConfirmTarget.estimatedOverdueFine > 0
+                ? tx('Complete Late Return?', 'Selesaikan Pengembalian Terlambat?')
+                : cleanReturnConfirmTarget?.incompleteCourier
+                  ? tx('Confirm Return Before Courier Finish?', 'Selesaikan Sebelum Kurir Kembali?')
+                  : tx('Confirm Complete Booking?', 'Konfirmasi Selesaikan Booking?')}
             </DialogTitle>
             <DialogDescription>
               {cleanReturnConfirmTarget
-                ? tx(
-                    `${cleanReturnConfirmTarget.invoiceNumber} is a delivery booking whose courier status is currently "${(cleanReturnConfirmTarget.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}". Confirm that all gear has arrived back at the branch. Courier status will automatically sync to Returned / Completed.`,
-                    `Status kurir ${cleanReturnConfirmTarget.invoiceNumber} saat ini masih "${(cleanReturnConfirmTarget.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}". Pastikan seluruh alat sudah kembali di cabang. Status kurir akan otomatis disinkronkan ke Selesai.`
-                  )
+                ? cleanReturnConfirmTarget.estimatedOverdueFine > 0
+                  ? tx(
+                      `${cleanReturnConfirmTarget.booking.invoiceNumber} is +${cleanReturnConfirmTarget.overdueHours}h past the grace period (est. fine Rp ${cleanReturnConfirmTarget.estimatedOverdueFine.toLocaleString('id-ID')}) with no overdue fine applied yet.${cleanReturnConfirmTarget.incompleteCourier ? ` Courier status "${(cleanReturnConfirmTarget.booking.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}" will also sync to Returned.` : ''} Complete without overdue fine, or apply fine first?`,
+                      `${cleanReturnConfirmTarget.booking.invoiceNumber} melewati batas pengembalian (+${cleanReturnConfirmTarget.overdueHours} jam, estimasi denda Rp ${cleanReturnConfirmTarget.estimatedOverdueFine.toLocaleString('id-ID')}) dan belum diterapkan denda.${cleanReturnConfirmTarget.incompleteCourier ? ` Status kurir "${(cleanReturnConfirmTarget.booking.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}" juga akan disinkronkan ke Selesai.` : ''} Selesaikan tanpa denda keterlambatan, atau terapkan denda terlebih dahulu?`
+                    )
+                  : cleanReturnConfirmTarget.incompleteCourier
+                    ? tx(
+                        `${cleanReturnConfirmTarget.booking.invoiceNumber} is a delivery booking whose courier status is currently "${(cleanReturnConfirmTarget.booking.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}". Confirm that all gear has arrived back at the branch. Courier status will automatically sync to Returned / Completed.`,
+                        `Status kurir ${cleanReturnConfirmTarget.booking.invoiceNumber} saat ini masih "${(cleanReturnConfirmTarget.booking.courierStatus ?? 'pending_dispatch').replace(/_/g, ' ')}". Pastikan seluruh alat sudah kembali di cabang. Status kurir akan otomatis disinkronkan ke Selesai.`
+                      )
+                    : tx(
+                        `Confirm return inspection is done for ${cleanReturnConfirmTarget.booking.invoiceNumber}? Healthy units will return to Available${cleanReturnConfirmTarget.booking.damageFine > 0 ? ' (damaged units remain in Maintenance)' : ''}${cleanReturnConfirmTarget.booking.deposit > 0 ? ' and deposit settlement will be finalized' : ''}.`,
+                        `Pastikan seluruh alat pada ${cleanReturnConfirmTarget.booking.invoiceNumber} sudah kembali dan diperiksa. Unit sehat akan kembali ke Tersedia${cleanReturnConfirmTarget.booking.damageFine > 0 ? ' (unit rusak tetap Maintenance)' : ''}${cleanReturnConfirmTarget.booking.deposit > 0 ? ' dan penyelesaian deposit akan diproses' : ''}.`
+                      )
                 : null}
             </DialogDescription>
           </DialogHeader>
-          <DialogFooter>
+          <DialogFooter className="flex-wrap gap-2">
             <Button
               variant="outline"
-              disabled={Boolean(cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.id)}
+              disabled={Boolean(
+                cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.booking.id
+              )}
               onClick={() => setCleanReturnConfirmTarget(null)}
             >
               {tx('Cancel', 'Batal')}
             </Button>
-            <Button
-              disabled={Boolean(cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.id)}
-              onClick={() => {
-                if (cleanReturnConfirmTarget) {
-                  void executeCleanReturn(cleanReturnConfirmTarget);
-                }
-              }}
-            >
-              {cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.id
-                ? tx('Completing...', 'Menyelesaikan...')
-                : tx('Yes, Complete & Sync Courier', 'Ya, Selesaikan & Sinkronkan Kurir')}
-            </Button>
+            {cleanReturnConfirmTarget && cleanReturnConfirmTarget.estimatedOverdueFine > 0 ? (
+              <>
+                <Button
+                  variant="outline"
+                  className="border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700"
+                  disabled={busyId === cleanReturnConfirmTarget.booking.id}
+                  onClick={() => {
+                    const { booking, estimatedOverdueFine } = cleanReturnConfirmTarget;
+                    setCleanReturnConfirmTarget(null);
+                    openOverdueDialog(booking, estimatedOverdueFine);
+                  }}
+                >
+                  {tx('Apply Fine', 'Terapkan Denda')}
+                </Button>
+                <Button
+                  disabled={busyId === cleanReturnConfirmTarget.booking.id}
+                  onClick={() =>
+                    void executeCleanReturn(cleanReturnConfirmTarget.booking, {
+                      waiveOverdueFine: true,
+                    })
+                  }
+                >
+                  {busyId === cleanReturnConfirmTarget.booking.id
+                    ? tx('Completing...', 'Menyelesaikan...')
+                    : tx('Complete Without Fine', 'Selesaikan Tanpa Denda')}
+                </Button>
+              </>
+            ) : (
+              <Button
+                disabled={Boolean(
+                  cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.booking.id
+                )}
+                onClick={() => {
+                  if (cleanReturnConfirmTarget) {
+                    void executeCleanReturn(cleanReturnConfirmTarget.booking);
+                  }
+                }}
+              >
+                {cleanReturnConfirmTarget && busyId === cleanReturnConfirmTarget.booking.id
+                  ? tx('Completing...', 'Menyelesaikan...')
+                  : cleanReturnConfirmTarget?.incompleteCourier
+                    ? tx('Yes, Complete & Sync Courier', 'Ya, Selesaikan & Sinkronkan Kurir')
+                    : tx('Yes, Complete Booking', 'Ya, Selesaikan')}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2749,13 +3273,17 @@ export function AdminBookingsPage() {
           {rollbackTarget ? (() => {
             const targets = getAllowedRollbackTargets(rollbackTarget);
             const showCourierSelect =
-              rollbackTarget.bookingStatus === 'completed' &&
+              (rollbackTarget.bookingStatus === 'completed' ||
+                rollbackTarget.bookingStatus === 'pending_settlement') &&
               rollbackTarget.logisticsType === 'delivery' &&
               rollbackToStatus === 'active_rent';
             const canCleanTx =
               rollbackTarget.bookingStatus === 'completed' ||
+              rollbackTarget.bookingStatus === 'pending_settlement' ||
               rollbackTarget.bookingStatus === 'cancelled' ||
-              rollbackTarget.bookingStatus === 'overdue';
+              rollbackTarget.bookingStatus === 'overdue' ||
+              rollbackTarget.damageFine > 0 ||
+              rollbackTarget.overdueFine > 0;
 
             const statusLabels: Record<BookingStatus, string> = {
               pending_payment: tx('Pending Payment', 'Menunggu Pembayaran'),
@@ -2763,6 +3291,7 @@ export function AdminBookingsPage() {
               confirmed: tx('Confirmed (Ready for Handover)', 'Dikonfirmasi (Siap Serah Terima)'),
               active_rent: tx('Active Rent', 'Sedang Disewa'),
               overdue: tx('Overdue', 'Terlambat'),
+              pending_settlement: tx('Pending Settlement', 'Menunggu Pelunasan'),
               completed: tx('Completed', 'Selesai'),
               cancelled: tx('Cancelled', 'Dibatalkan'),
             };

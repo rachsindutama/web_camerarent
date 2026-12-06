@@ -17,6 +17,7 @@ import { reacquireBookingLocks, syncAvailabilitySlotStatus } from '@/lib/availab
 import {
   computeNextPaymentStatus,
   getBookingPaymentSummary,
+  reconcilePaymentsForRollback,
   resolveBookingPaymentMethod,
 } from '@/lib/bookingPayments';
 import { calculateOverdueFine } from '@/hooks/useOverdueCalc';
@@ -25,9 +26,28 @@ import type {
   BookingStatus,
   CourierStatus,
   DamageReport,
+  PaymentStatus,
   Tenant,
   Transaction,
 } from '@/types/schema';
+
+async function getLoggedFineTotals(
+  bookingId: string
+): Promise<{ loggedOverdue: number; loggedDamage: number }> {
+  if (!db) return { loggedOverdue: 0, loggedDamage: 0 };
+  const snap = await getDocs(
+    query(collection(db, 'transactions'), where('bookingId', '==', bookingId))
+  );
+  let loggedOverdue = 0;
+  let loggedDamage = 0;
+  for (const d of snap.docs) {
+    const data = d.data() as Partial<Transaction>;
+    const amt = Math.max(0, Number(data.amount) || 0);
+    if (data.type === 'overdue_fine') loggedOverdue += amt;
+    if (data.type === 'damage_fine') loggedDamage += amt;
+  }
+  return { loggedOverdue, loggedDamage };
+}
 
 export interface DamageReportUnitEntry {
   unitId: string;
@@ -75,44 +95,45 @@ export async function savePreRentalChecklistOp(
 
 export async function applyOverdueFineOp(
   booking: Booking,
-  fineAmount: number,
-  verifiedByUid: string,
-  paymentMethod?: Transaction['paymentMethod']
+  fineAmount: number
 ): Promise<void> {
   if (!db) throw new Error('Firestore not initialized');
-  const resolvedMethod = paymentMethod ?? resolveBookingPaymentMethod(booking);
+  const nextTotalAmount =
+    booking.subtotal + booking.deliveryFee + booking.deposit + fineAmount + booking.damageFine;
+
+  const existingPayments = booking.payments ?? [];
+  const nextPaymentStatus: PaymentStatus =
+    existingPayments.length > 0
+      ? computeNextPaymentStatus(nextTotalAmount, existingPayments)
+      : fineAmount > 0 && booking.paymentStatus === 'paid'
+        ? 'partial_paid'
+        : booking.paymentStatus;
 
   await updateDoc(doc(db, 'bookings', booking.id), {
     bookingStatus: 'overdue',
     overdueFine: fineAmount,
-    totalAmount:
-      booking.subtotal + booking.deliveryFee + booking.deposit + fineAmount + booking.damageFine,
+    totalAmount: nextTotalAmount,
+    paymentStatus: nextPaymentStatus,
   });
   await syncAvailabilitySlotStatus(booking.id, 'overdue');
-
-  if (fineAmount > 0) {
-    await addDoc(collection(db, 'transactions'), {
-      tenantId: booking.tenantId,
-      bookingId: booking.id,
-      type: 'overdue_fine',
-      category: 'revenue',
-      amount: fineAmount,
-      paymentMethod: resolvedMethod,
-      notes: `Overdue fine assessed for ${booking.invoiceNumber}`,
-      verifiedBy: verifiedByUid,
-      createdAt: Timestamp.now(),
-    });
-  }
 }
 
 export async function completeCleanReturnOp(
   booking: Booking,
   bookingTenant: Tenant,
   verifiedByUid: string,
-  paymentMethod?: Transaction['paymentMethod']
-): Promise<{ finalOverdueFine: number; netDepositRefund: number }> {
+  options?: {
+    paymentMethod?: Transaction['paymentMethod'];
+    waiveOverdueFine?: boolean;
+  }
+): Promise<{
+  finalOverdueFine: number;
+  netDepositRefund: number;
+  extraOverdueDue: number;
+  bookingStatus: BookingStatus;
+}> {
   if (!db) throw new Error('Firestore not initialized');
-  const resolvedMethod = paymentMethod ?? resolveBookingPaymentMethod(booking);
+  const resolvedMethod = options?.paymentMethod ?? resolveBookingPaymentMethod(booking);
 
   const summary = getBookingPaymentSummary(booking);
   if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
@@ -123,34 +144,63 @@ export async function completeCleanReturnOp(
 
   const now = new Date();
   const overdueCalc = calculateOverdueFine(booking, bookingTenant, now);
+  const waivedOverdue = Boolean(
+    options?.waiveOverdueFine && overdueCalc.isOverdue && booking.overdueFine === 0
+  );
   const newlyAssessedOverdue =
-    overdueCalc.isOverdue && booking.overdueFine === 0 ? overdueCalc.estimatedFine : 0;
+    !waivedOverdue && overdueCalc.isOverdue && booking.overdueFine === 0
+      ? overdueCalc.estimatedFine
+      : 0;
   const finalOverdueFine = Math.max(booking.overdueFine, newlyAssessedOverdue);
+  const totalDamageFine = Math.max(0, Number(booking.damageFine) || 0);
 
   const paidDeposit = Math.min(
     booking.deposit,
     Math.max(0, summary.verifiedAmount - (booking.subtotal + booking.deliveryFee))
   );
-  const deductedForOverdue = Math.min(finalOverdueFine, paidDeposit);
-  const extraOverdueDue = Math.max(0, finalOverdueFine - paidDeposit);
-  const netDepositRefund = Math.max(0, paidDeposit - deductedForOverdue);
+  const combinedFine = finalOverdueFine + totalDamageFine;
+  const alreadyPaidForExistingFines = Math.min(
+    combinedFine,
+    Math.max(0, summary.verifiedAmount - summary.baseTotal)
+  );
+  const uncoveredFine = Math.max(0, combinedFine - alreadyPaidForExistingFines);
+  const deductedForFine = Math.min(uncoveredFine, paidDeposit);
+  const extraFineDue = Math.max(0, uncoveredFine - deductedForFine);
+  const netDepositRefund = Math.max(0, paidDeposit - deductedForFine);
+  const nextTotalAmount = summary.baseTotal + alreadyPaidForExistingFines + extraFineDue;
 
-  const returnNote =
-    finalOverdueFine > 0
-      ? `Dikembalikan terlambat (${overdueCalc.billableLateHours} jam lewat grace period) — denda overdue Rp ${finalOverdueFine.toLocaleString('id-ID')} (potong deposit Rp ${deductedForOverdue.toLocaleString('id-ID')}, refund sisa Rp ${netDepositRefund.toLocaleString('id-ID')}).`
-      : 'Clean return verified — unit kembali tepat waktu dalam kondisi baik & deposit direfund penuh.';
+  if ((booking.overdueFine > 0 || totalDamageFine > 0) && extraFineDue > 0) {
+    throw new Error(
+      `Tidak dapat menyelesaikan pesanan: sisa tagihan denda Rp ${extraFineDue.toLocaleString('id-ID')} belum lunas.`
+    );
+  }
 
   const returnedTs = Timestamp.fromDate(now);
+  const isFullySettledAfter = nextTotalAmount <= 0 || summary.verifiedAmount >= nextTotalAmount;
+  const nextBookingStatus: BookingStatus = isFullySettledAfter
+    ? 'completed'
+    : 'pending_settlement';
+
+  const nextPaymentStatus: PaymentStatus =
+    nextTotalAmount > 0 && summary.verifiedAmount < nextTotalAmount
+      ? summary.hasPendingInstallments
+        ? 'waiting_verification'
+        : 'partial_paid'
+      : netDepositRefund > 0
+        ? 'refunded'
+        : 'paid';
+
+  const returnNote = waivedOverdue
+    ? `Pengembalian diverifikasi — keterlambatan (+${overdueCalc.billableLateHours} jam) dibebaskan dari denda oleh admin${totalDamageFine > 0 ? `; biaya kerusakan Rp ${totalDamageFine.toLocaleString('id-ID')}` : ''}.`
+    : combinedFine > 0
+      ? `Pengembalian diverifikasi — total denda Rp ${combinedFine.toLocaleString('id-ID')} (potong deposit Rp ${deductedForFine.toLocaleString('id-ID')}, refund sisa Rp ${netDepositRefund.toLocaleString('id-ID')}).`
+      : 'Clean return verified — unit kembali tepat waktu dalam kondisi baik & deposit direfund penuh.';
+
   await updateDoc(doc(db, 'bookings', booking.id), {
-    bookingStatus: 'completed',
-    paymentStatus: netDepositRefund > 0 ? 'refunded' : 'paid',
+    bookingStatus: nextBookingStatus,
+    paymentStatus: nextPaymentStatus,
     overdueFine: finalOverdueFine,
-    totalAmount:
-      booking.subtotal +
-      booking.deliveryFee +
-      booking.deposit +
-      booking.damageFine +
-      extraOverdueDue,
+    totalAmount: nextTotalAmount,
     returnedAt: returnedTs,
     returnNotes: returnNote,
     ...(booking.logisticsType === 'delivery'
@@ -160,38 +210,88 @@ export async function completeCleanReturnOp(
         }
       : {}),
   });
-  await syncAvailabilitySlotStatus(booking.id, 'completed');
+  await syncAvailabilitySlotStatus(
+    booking.id,
+    nextBookingStatus,
+    booking.items.map((i) => i.unitId)
+  );
 
+  const damagedSet = new Set<string>([
+    ...(booking.damagedUnitIds ?? []),
+    ...(booking.damagedUnitId ? [booking.damagedUnitId] : []),
+  ]);
   for (const item of booking.items) {
-    await updateDoc(doc(db, 'equipment_units', item.unitId), {
-      status: 'available',
-      lastCheckedAt: Timestamp.now(),
-    });
+    if (!damagedSet.has(item.unitId)) {
+      await updateDoc(doc(db, 'equipment_units', item.unitId), {
+        status: 'available',
+        lastCheckedAt: Timestamp.now(),
+      });
+    }
   }
 
-  if (newlyAssessedOverdue > 0) {
-    await addDoc(collection(db, 'transactions'), {
-      tenantId: booking.tenantId,
-      bookingId: booking.id,
-      type: 'overdue_fine',
-      category: 'revenue',
-      amount: newlyAssessedOverdue,
-      paymentMethod: resolvedMethod,
-      notes: `Auto overdue fine on return (${overdueCalc.billableLateHours}h late) for ${booking.invoiceNumber}`,
-      verifiedBy: verifiedByUid,
-      createdAt: Timestamp.now(),
-    });
+  if (combinedFine > 0) {
+    const { loggedOverdue, loggedDamage } = await getLoggedFineTotals(booking.id);
+    const paidOverdue = Math.min(finalOverdueFine, alreadyPaidForExistingFines);
+    const paidDamage = Math.min(
+      totalDamageFine,
+      Math.max(0, alreadyPaidForExistingFines - paidOverdue)
+    );
+    const uncoveredOverdue = Math.max(0, finalOverdueFine - paidOverdue);
+    const uncoveredDamage = Math.max(0, totalDamageFine - paidDamage);
+
+    const depForOverdue = Math.min(uncoveredOverdue, deductedForFine);
+    const depForDamage = Math.min(
+      uncoveredDamage,
+      Math.max(0, deductedForFine - depForOverdue)
+    );
+
+    const toLogOverdue = Math.min(
+      Math.max(0, finalOverdueFine - loggedOverdue),
+      paidOverdue + depForOverdue
+    );
+    const toLogDamage = Math.min(
+      Math.max(0, totalDamageFine - loggedDamage),
+      paidDamage + depForDamage
+    );
+
+    if (toLogOverdue > 0) {
+      await addDoc(collection(db, 'transactions'), {
+        tenantId: booking.tenantId,
+        bookingId: booking.id,
+        type: 'overdue_fine',
+        category: 'revenue',
+        amount: toLogOverdue,
+        paymentMethod: resolvedMethod,
+        notes: `Overdue fine collected on return (${overdueCalc.billableLateHours}h late) for ${booking.invoiceNumber}`,
+        verifiedBy: verifiedByUid,
+        createdAt: Timestamp.now(),
+      });
+    }
+
+    if (toLogDamage > 0) {
+      await addDoc(collection(db, 'transactions'), {
+        tenantId: booking.tenantId,
+        bookingId: booking.id,
+        type: 'damage_fine',
+        category: 'revenue',
+        amount: toLogDamage,
+        paymentMethod: resolvedMethod,
+        notes: `Damage fine settled via deposit deduction for ${booking.invoiceNumber}`,
+        verifiedBy: verifiedByUid,
+        createdAt: Timestamp.now(),
+      });
+    }
   }
 
-  if (deductedForOverdue > 0) {
+  if (deductedForFine > 0) {
     await addDoc(collection(db, 'transactions'), {
       tenantId: booking.tenantId,
       bookingId: booking.id,
       type: 'deposit_refund',
       category: 'liability',
-      amount: deductedForOverdue,
+      amount: deductedForFine,
       paymentMethod: resolvedMethod,
-      notes: `Deposit applied to overdue fine (${booking.invoiceNumber})`,
+      notes: `Deposit applied to post-rental fine (${booking.invoiceNumber})`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
     });
@@ -206,15 +306,20 @@ export async function completeCleanReturnOp(
       amount: netDepositRefund,
       paymentMethod: resolvedMethod,
       notes:
-        deductedForOverdue > 0
-          ? `Remaining deposit refund after overdue deduction (${booking.invoiceNumber})`
+        deductedForFine > 0
+          ? `Remaining deposit refund after fine deduction (${booking.invoiceNumber})`
           : `Clean return deposit refund for ${booking.invoiceNumber}`,
       verifiedBy: verifiedByUid,
       createdAt: Timestamp.now(),
     });
   }
 
-  return { finalOverdueFine, netDepositRefund };
+  return {
+    finalOverdueFine,
+    netDepositRefund,
+    extraOverdueDue: extraFineDue,
+    bookingStatus: nextBookingStatus,
+  };
 }
 
 export async function cancelBookingOp(
@@ -334,7 +439,6 @@ export async function submitDamageReportOp(
     entries: DamageReportUnitEntry[];
     evidencePhotos: string[];
     includeOverdueFine?: boolean;
-    paymentMethod?: Transaction['paymentMethod'];
   },
   verifiedByUid: string
 ): Promise<{
@@ -342,20 +446,14 @@ export async function submitDamageReportOp(
   finalOverdueFine: number;
   remainingDepositRefund: number;
   extraFineAmount: number;
+  bookingStatus: BookingStatus;
 }> {
   if (!db) throw new Error('Firestore not initialized');
-  const resolvedMethod = params.paymentMethod ?? resolveBookingPaymentMethod(booking);
   if (params.entries.length === 0) {
     throw new Error('Select at least one damaged unit.');
   }
 
   const summary = getBookingPaymentSummary(booking);
-  if (!summary.isBaseFullyPaid || summary.baseRemainingAmount > 0) {
-    throw new Error(
-      `Tidak dapat menyelesaikan pesanan: sisa tagihan Rp ${summary.baseRemainingAmount.toLocaleString('id-ID')} belum lunas.`
-    );
-  }
-
   const now = new Date();
   const includeOverdue = params.includeOverdueFine !== false;
   const overdueCalc = calculateOverdueFine(booking, bookingTenant, now);
@@ -368,17 +466,29 @@ export async function submitDamageReportOp(
   const normalizedEntries = params.entries.map((e) => ({
     ...e,
     repairCost: Math.max(0, Number(e.repairCost) || 0),
-    description: e.description.trim() || 'Post-rental equipment damage assessed.',
+    description: e.description.trim() || 'Equipment damage assessed.',
   }));
 
   const totalRepairCost = normalizedEntries.reduce((sum, e) => sum + e.repairCost, 0);
-  const combinedFine = totalRepairCost + finalOverdueFine;
-  const deductedFromDeposit = Math.min(combinedFine, booking.deposit);
-  const extraFineAmount = Math.max(0, combinedFine - booking.deposit);
+  const existingFines = (booking.overdueFine || 0) + (booking.damageFine || 0);
+  const alreadyPaidForExistingFines = Math.min(
+    existingFines,
+    Math.max(0, summary.verifiedAmount - summary.baseTotal)
+  );
+  const nextDamageFine = (booking.damageFine || 0) + totalRepairCost;
+  const uncoveredOverdue = Math.max(0, finalOverdueFine - alreadyPaidForExistingFines);
+  const combinedFine = nextDamageFine + finalOverdueFine;
+  const uncoveredCombinedFine = Math.max(0, combinedFine - alreadyPaidForExistingFines);
+  const deductedFromDeposit = Math.min(uncoveredCombinedFine, booking.deposit);
+  const extraFineAmount = Math.max(0, uncoveredCombinedFine - deductedFromDeposit);
   const remainingDepositRefund = Math.max(0, booking.deposit - deductedFromDeposit);
+  const nextTotalAmount = summary.baseTotal + alreadyPaidForExistingFines + extraFineAmount;
 
   const damagedSet = new Set(normalizedEntries.map((e) => e.unitId));
-  let depositPoolRemaining = Math.max(0, booking.deposit - finalOverdueFine);
+  let depositPoolRemaining = Math.max(
+    0,
+    booking.deposit - uncoveredOverdue - (booking.damageFine || 0)
+  );
 
   for (const entry of normalizedEntries) {
     const deductedForEntry = Math.min(entry.repairCost, depositPoolRemaining);
@@ -402,13 +512,22 @@ export async function submitDamageReportOp(
   }
 
   for (const item of booking.items) {
-    const isDamaged = damagedSet.has(item.unitId);
-    await updateDoc(doc(db, 'equipment_units', item.unitId), {
-      status: isDamaged ? 'maintenance' : 'available',
-      ...(isDamaged ? { condition: 'damaged' } : {}),
-      lastCheckedAt: Timestamp.now(),
-    });
+    if (damagedSet.has(item.unitId)) {
+      await updateDoc(doc(db, 'equipment_units', item.unitId), {
+        status: 'maintenance',
+        condition: 'damaged',
+        lastCheckedAt: Timestamp.now(),
+      });
+    }
   }
+
+  const mergedDamagedUnitIds = Array.from(
+    new Set([
+      ...(booking.damagedUnitIds ?? []),
+      ...(booking.damagedUnitId ? [booking.damagedUnitId] : []),
+      ...normalizedEntries.map((e) => e.unitId),
+    ])
+  );
 
   const damagedLabels = normalizedEntries
     .map((e) => {
@@ -422,96 +541,40 @@ export async function submitDamageReportOp(
       ? ` + denda overdue Rp ${finalOverdueFine.toLocaleString('id-ID')}`
       : '';
 
-  const returnedTs = Timestamp.fromDate(now);
+  const nextPaymentStatus: PaymentStatus =
+    (booking.payments ?? []).length > 0
+      ? computeNextPaymentStatus(nextTotalAmount, booking.payments ?? [])
+      : nextTotalAmount > 0 && summary.verifiedAmount < nextTotalAmount
+        ? 'partial_paid'
+        : booking.paymentStatus;
+
+  const shouldFlagOverdue =
+    newlyAssessedOverdue > 0 && booking.bookingStatus === 'active_rent';
+  const nextBookingStatus: BookingStatus = shouldFlagOverdue
+    ? 'overdue'
+    : booking.bookingStatus;
+
   await updateDoc(doc(db, 'bookings', booking.id), {
-    damageFine: totalRepairCost,
+    damageFine: nextDamageFine,
     overdueFine: finalOverdueFine,
-    damagedUnitId: normalizedEntries[0].unitId,
-    damagedUnitIds: normalizedEntries.map((e) => e.unitId),
-    bookingStatus: 'completed',
-    paymentStatus: remainingDepositRefund > 0 ? 'refunded' : 'paid',
-    returnedAt: returnedTs,
-    returnNotes: `Dikembalikan dengan laporan kerusakan (${normalizedEntries.length} unit: ${damagedLabels}) — biaya perbaikan Rp ${totalRepairCost.toLocaleString('id-ID')}${overdueNote}.`,
-    totalAmount:
-      booking.subtotal +
-      booking.deliveryFee +
-      booking.deposit +
-      extraFineAmount,
-    ...(booking.logisticsType === 'delivery'
-      ? {
-          courierStatus: 'returned' as const,
-          'courierTimestamps.returned': booking.courierTimestamps?.returned ?? returnedTs,
-        }
-      : {}),
+    damagedUnitId: mergedDamagedUnitIds[0],
+    damagedUnitIds: mergedDamagedUnitIds,
+    totalAmount: nextTotalAmount,
+    paymentStatus: nextPaymentStatus,
+    ...(shouldFlagOverdue ? { bookingStatus: 'overdue' as const } : {}),
+    returnNotes: `Laporan kerusakan dicatat (${normalizedEntries.length} unit: ${damagedLabels}) — biaya perbaikan Rp ${nextDamageFine.toLocaleString('id-ID')}${overdueNote}.`,
   });
 
-  await syncAvailabilitySlotStatus(
-    booking.id,
-    'completed',
-    booking.items.map((i) => i.unitId)
-  );
-
-  if (newlyAssessedOverdue > 0) {
-    await addDoc(collection(db, 'transactions'), {
-      tenantId: booking.tenantId,
-      bookingId: booking.id,
-      type: 'overdue_fine',
-      category: 'revenue',
-      amount: newlyAssessedOverdue,
-      paymentMethod: resolvedMethod,
-      notes: `Overdue fine on damaged return (${overdueCalc.billableLateHours}h late) for ${booking.invoiceNumber}`,
-      verifiedBy: verifiedByUid,
-      createdAt: Timestamp.now(),
-    });
-  }
-
-  if (totalRepairCost > 0) {
-    await addDoc(collection(db, 'transactions'), {
-      tenantId: booking.tenantId,
-      bookingId: booking.id,
-      type: 'damage_fine',
-      category: 'revenue',
-      amount: totalRepairCost,
-      paymentMethod: resolvedMethod,
-      notes: `Damage fine (${normalizedEntries.length} unit) for ${booking.invoiceNumber} — Total Repair Rp ${totalRepairCost}, Extra Rp ${extraFineAmount}`,
-      verifiedBy: verifiedByUid,
-      createdAt: Timestamp.now(),
-    });
-  }
-
-  if (deductedFromDeposit > 0) {
-    await addDoc(collection(db, 'transactions'), {
-      tenantId: booking.tenantId,
-      bookingId: booking.id,
-      type: 'deposit_refund',
-      category: 'liability',
-      amount: deductedFromDeposit,
-      paymentMethod: resolvedMethod,
-      notes: `Deposit forfeited to cover damage${finalOverdueFine > 0 ? ' & overdue' : ''} fine (${booking.invoiceNumber})`,
-      verifiedBy: verifiedByUid,
-      createdAt: Timestamp.now(),
-    });
-  }
-
-  if (remainingDepositRefund > 0) {
-    await addDoc(collection(db, 'transactions'), {
-      tenantId: booking.tenantId,
-      bookingId: booking.id,
-      type: 'deposit_refund',
-      category: 'liability',
-      amount: remainingDepositRefund,
-      paymentMethod: resolvedMethod,
-      notes: `Partial deposit refund after deduction (${booking.invoiceNumber})`,
-      verifiedBy: verifiedByUid,
-      createdAt: Timestamp.now(),
-    });
+  if (shouldFlagOverdue) {
+    await syncAvailabilitySlotStatus(booking.id, 'overdue');
   }
 
   return {
-    totalRepairCost,
+    totalRepairCost: nextDamageFine,
     finalOverdueFine,
     remainingDepositRefund,
     extraFineAmount,
+    bookingStatus: nextBookingStatus,
   };
 }
 
@@ -519,6 +582,7 @@ export function getAllowedRollbackTargets(booking: Booking): BookingStatus[] {
   const verifiedAmount = getBookingPaymentSummary(booking).verifiedAmount;
   switch (booking.bookingStatus) {
     case 'completed':
+    case 'pending_settlement':
       return ['active_rent', 'confirmed'];
     case 'cancelled':
       return verifiedAmount > 0 ? ['confirmed', 'pending_payment'] : ['pending_payment'];
@@ -554,7 +618,8 @@ export async function rollbackBookingStatusOp(
   }
 
   const fromStatus = booking.bookingStatus;
-  if (fromStatus === 'completed' || fromStatus === 'cancelled') {
+  const wasReturned = fromStatus === 'completed' || fromStatus === 'pending_settlement';
+  if (wasReturned || fromStatus === 'cancelled') {
     await reacquireBookingLocks(booking, params.targetStatus);
   } else {
     await syncAvailabilitySlotStatus(booking.id, params.targetStatus);
@@ -573,7 +638,7 @@ export async function rollbackBookingStatusOp(
       const notes = txData.notes ?? '';
       let shouldDelete = false;
 
-      if (fromStatus === 'completed') {
+      if (wasReturned) {
         shouldDelete =
           type === 'deposit_refund' || type === 'damage_fine' || type === 'overdue_fine';
       } else if (fromStatus === 'cancelled') {
@@ -581,8 +646,13 @@ export async function rollbackBookingStatusOp(
           type === 'deposit_refund' ||
           type === 'operational_expense' ||
           (type === 'rental_income' && notes.includes('Forfeited deposit on cancelled booking'));
-      } else if (fromStatus === 'overdue') {
-        shouldDelete = type === 'overdue_fine';
+      } else if (
+        fromStatus === 'overdue' ||
+        booking.damageFine > 0 ||
+        booking.overdueFine > 0
+      ) {
+        shouldDelete =
+          type === 'overdue_fine' || (booking.damageFine > 0 && type === 'damage_fine');
       }
 
       if (shouldDelete) {
@@ -591,7 +661,7 @@ export async function rollbackBookingStatusOp(
       }
     }
 
-    if (fromStatus === 'completed' && booking.damageFine > 0) {
+    if (wasReturned || booking.damageFine > 0) {
       const dmgSnap = await getDocs(
         query(collection(db, 'damage_reports'), where('bookingId', '==', booking.id))
       );
@@ -606,13 +676,34 @@ export async function rollbackBookingStatusOp(
     Math.max(0, Number(booking.subtotal) || 0) +
     Math.max(0, Number(booking.deliveryFee) || 0) +
     Math.max(0, Number(booking.deposit) || 0);
+  const effectiveTotalAfterRollback = params.cleanupSettlementTransactions
+    ? baseTotal
+    : Math.max(baseTotal, Number(booking.totalAmount) || 0);
 
-  const nextPaymentStatus =
-    (booking.payments ?? []).length > 0
-      ? computeNextPaymentStatus(baseTotal, booking.payments ?? [])
-      : booking.paymentStatus === 'refunded'
+  const rawPayments = booking.payments ?? [];
+  const cleanedPayments = params.cleanupSettlementTransactions
+    ? reconcilePaymentsForRollback(rawPayments, baseTotal)
+    : rawPayments;
+
+  const cleanedAmountPaid =
+    rawPayments.length > 0
+      ? cleanedPayments
+          .filter((p) => p.status === 'verified')
+          .reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+      : booking.paymentStatus === 'unpaid'
+        ? 0
+        : effectiveTotalAfterRollback > 0
+          ? Math.min(effectiveTotalAfterRollback, Math.max(0, Number(booking.amountPaid) || 0))
+          : 0;
+
+  const nextPaymentStatus: PaymentStatus =
+    rawPayments.length > 0
+      ? computeNextPaymentStatus(effectiveTotalAfterRollback, cleanedPayments)
+      : effectiveTotalAfterRollback > 0 && cleanedAmountPaid >= effectiveTotalAfterRollback
         ? 'paid'
-        : booking.paymentStatus;
+        : cleanedAmountPaid > 0
+          ? 'partial_paid'
+          : 'unpaid';
 
   const trimmedReason = params.reason?.trim() ?? '';
   const patch: UpdateData<DocumentData> = {
@@ -627,11 +718,15 @@ export async function rollbackBookingStatusOp(
     patch.overdueFine = 0;
     patch.damageFine = 0;
     patch.totalAmount = baseTotal;
+    patch.amountPaid = cleanedAmountPaid;
+    if (rawPayments.length > 0) {
+      patch.payments = cleanedPayments;
+    }
     patch.damagedUnitId = deleteField();
     patch.damagedUnitIds = deleteField();
   }
 
-  if (fromStatus === 'completed') {
+  if (wasReturned) {
     patch.returnedAt = deleteField();
     if (booking.logisticsType === 'delivery') {
       const nextCourier: CourierStatus =

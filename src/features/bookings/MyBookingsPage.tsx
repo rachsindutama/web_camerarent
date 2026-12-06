@@ -27,6 +27,8 @@ import { expireStalePendingBookings, getPaymentExpiryInfo } from '@/lib/bookingE
 import {
   computeNextPaymentStatus,
   getBookingPaymentSummary,
+  getEffectiveBookingStatus,
+  getEffectivePaymentStatus,
   suggestPaymentStageName,
 } from '@/lib/bookingPayments';
 import { generateHandoverPdf } from '@/lib/handoverPdf';
@@ -142,13 +144,13 @@ export function MyBookingsPage() {
   }, [allTenants]);
 
   const classifyBooking = (b: Booking) => {
+    const summary = getBookingPaymentSummary(b);
     const isVerifying =
-      b.bookingStatus === 'waiting_verification' ||
-      (b.bookingStatus === 'pending_payment' && b.paymentStatus === 'waiting_verification');
-    const isRejected =
       b.bookingStatus !== 'cancelled' &&
-      b.bookingStatus !== 'completed' &&
-      getBookingPaymentSummary(b).hasUnresolvedRejection;
+      (b.bookingStatus === 'waiting_verification' ||
+        b.paymentStatus === 'waiting_verification' ||
+        summary.hasPendingInstallments);
+    const isRejected = b.bookingStatus !== 'cancelled' && summary.hasUnresolvedRejection;
     return { isVerifying, isRejected };
   };
 
@@ -160,19 +162,24 @@ export function MyBookingsPage() {
       confirmed: 0,
       active_rent: 0,
       overdue: 0,
+      pending_settlement: 0,
       completed: 0,
       cancelled: 0,
     };
     bookings.forEach((b) => {
+      const effectiveStatus = getEffectiveBookingStatus(b);
       const { isVerifying, isRejected } = classifyBooking(b);
       if (isVerifying) {
         c.waiting_verification += 1;
       } else if (isRejected) {
         c.payment_rejected += 1;
-      } else if (b.bookingStatus === 'pending_payment') {
-        c.pending_payment += 1;
-      } else if (b.bookingStatus in c) {
-        c[b.bookingStatus] += 1;
+      }
+      if (
+        effectiveStatus !== 'waiting_verification' &&
+        !(effectiveStatus === 'pending_payment' && (isVerifying || isRejected)) &&
+        effectiveStatus in c
+      ) {
+        c[effectiveStatus] += 1;
       }
     });
     return c;
@@ -181,14 +188,15 @@ export function MyBookingsPage() {
   const filteredBookings = useMemo(() => {
     const q = search.trim().toLowerCase();
     return bookings.filter((b) => {
+      const effectiveStatus = getEffectiveBookingStatus(b);
       const { isVerifying, isRejected } = classifyBooking(b);
       if (statusFilter === 'waiting_verification') {
         if (!isVerifying) return false;
       } else if (statusFilter === 'payment_rejected') {
         if (!isRejected) return false;
       } else if (statusFilter === 'pending_payment') {
-        if (b.bookingStatus !== 'pending_payment' || isVerifying || isRejected) return false;
-      } else if (statusFilter !== 'all' && b.bookingStatus !== statusFilter) {
+        if (effectiveStatus !== 'pending_payment' || isVerifying || isRejected) return false;
+      } else if (statusFilter !== 'all' && effectiveStatus !== statusFilter) {
         return false;
       }
 
@@ -419,6 +427,16 @@ export function MyBookingsPage() {
             >
               {tx('Overdue', 'Telat')} ({counts.overdue})
             </TabsTrigger>
+            <TabsTrigger
+              value="pending_settlement"
+              className={
+                counts.pending_settlement > 0
+                  ? 'text-xs text-amber-700 data-[state=active]:text-amber-700'
+                  : 'text-xs'
+              }
+            >
+              {tx('Settlement', 'Pelunasan')} ({counts.pending_settlement})
+            </TabsTrigger>
             <TabsTrigger value="completed" className="text-xs">
               {tx('Completed', 'Selesai')} ({counts.completed})
             </TabsTrigger>
@@ -471,6 +489,12 @@ export function MyBookingsPage() {
             const overdue = calculateOverdueFine(booking, tenant);
             const expiry = getPaymentExpiryInfo(booking, settings.paymentExpiryHours, nowMs);
             const paySummary = getBookingPaymentSummary(booking);
+            const effectiveStatus = getEffectiveBookingStatus(booking, paySummary);
+            const effectivePayStatus = getEffectivePaymentStatus(booking, paySummary);
+            const isFineSettlement =
+              effectiveStatus === 'pending_settlement' ||
+              effectiveStatus === 'completed' ||
+              (paySummary.isBaseFullyPaid && (booking.overdueFine > 0 || booking.damageFine > 0));
             const needsHandoverConfirm =
               Boolean(booking.preRentalChecklist) &&
               !booking.preRentalChecklist?.confirmedByUserAt;
@@ -493,18 +517,18 @@ export function MyBookingsPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
                       <CardTitle className="font-mono text-sm">{booking.invoiceNumber}</CardTitle>
-                      <StatusBadge status={booking.bookingStatus} />
+                      <StatusBadge status={effectiveStatus} />
                       {booking.membershipTier === 'premium' ? (
                         <MembershipBadge tier="premium" />
                       ) : null}
                       {paySummary.hasUnresolvedRejection ? (
                         <StatusBadge status="payment_rejected" />
-                      ) : booking.paymentStatus === 'waiting_verification' ? (
+                      ) : effectivePayStatus === 'waiting_verification' ? (
                         <StatusBadge
                           status="waiting_verification"
                           label={tx('Receipt Pending Review', 'Bukti Menunggu Verifikasi')}
                         />
-                      ) : booking.paymentStatus === 'partial_paid' ? (
+                      ) : effectivePayStatus === 'partial_paid' ? (
                         <StatusBadge status="partial_paid" />
                       ) : null}
                       {expiry.applies ? (
@@ -532,9 +556,11 @@ export function MyBookingsPage() {
                           <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                           {paySummary.hasUnresolvedRejection
                             ? tx('Re-upload Proof', 'Unggah Ulang Bukti')
-                            : paySummary.payments.length > 0
-                              ? tx('Add Payment', 'Tambah Pembayaran')
-                              : tx('Upload Payment Proof', 'Unggah Bukti Bayar')}
+                            : isFineSettlement
+                              ? tx('Pay Remaining / Fine', 'Bayar Sisa / Denda')
+                              : paySummary.payments.length > 0
+                                ? tx('Add Payment', 'Tambah Pembayaran')
+                                : tx('Upload Payment Proof', 'Unggah Bukti Bayar')}
                         </Button>
                       ) : null}
 
@@ -569,9 +595,13 @@ export function MyBookingsPage() {
                         {tx('Invoice PNG', 'Invoice PNG')}
                       </Button>
 
-                      {['confirmed', 'active_rent', 'overdue', 'completed'].includes(
-                        booking.bookingStatus
-                      ) ? (
+                      {[
+                        'confirmed',
+                        'active_rent',
+                        'overdue',
+                        'pending_settlement',
+                        'completed',
+                      ].includes(effectiveStatus) ? (
                         <Button
                           variant="outline"
                           size="sm"
@@ -626,30 +656,45 @@ export function MyBookingsPage() {
                         </p>
                       ) : null}
                     </div>
-                    <div className="sm:text-right">
-                      <p className="font-mono text-[10px] uppercase text-zinc-400">
-                        {tx('Total Payable', 'Total Tagihan')}
-                      </p>
-                      <p className="mt-0.5 text-sm font-semibold text-zinc-950">
-                        <CurrencyText amount={booking.totalAmount} />
-                      </p>
-                      <p className="text-[11px] text-zinc-500">
-                        {tx('Includes', 'Termasuk')} <CurrencyText amount={booking.deposit} />{' '}
-                        {tx('refundable deposit', 'deposit jaminan')}
-                      </p>
-                      {paySummary.payments.length > 0 && !paySummary.isFullyPaid ? (
-                        <p className="mt-0.5 font-mono text-[10px] text-zinc-700">
-                          {tx('Paid', 'Terbayar')}{' '}
-                          <CurrencyText amount={paySummary.verifiedAmount} className="font-semibold" />
-                          {' · '}
-                          {tx('Remaining', 'Sisa')}{' '}
-                          <CurrencyText
-                            amount={paySummary.remainingAmount}
-                            className="font-semibold text-amber-700"
-                          />
-                        </p>
-                      ) : null}
-                    </div>
+                    {(() => {
+                      const unbilledOverdue =
+                        booking.overdueFine === 0 && overdue.isOverdue ? overdue.estimatedFine : 0;
+                      const displayedTotal = booking.totalAmount + unbilledOverdue;
+                      const displayedRemaining = Math.max(
+                        0,
+                        displayedTotal - paySummary.verifiedAmount
+                      );
+                      return (
+                        <div className="sm:text-right">
+                          <p className="font-mono text-[10px] uppercase text-zinc-400">
+                            {tx('Total Payable', 'Total Tagihan')}
+                          </p>
+                          <p className="mt-0.5 text-sm font-semibold text-zinc-950">
+                            <CurrencyText amount={displayedTotal} />
+                          </p>
+                          <p className="text-[11px] text-zinc-500">
+                            {tx('Includes', 'Termasuk')} <CurrencyText amount={booking.deposit} />{' '}
+                            {tx('refundable deposit', 'deposit jaminan')}
+                          </p>
+                          {(paySummary.payments.length > 0 && !paySummary.isFullyPaid) ||
+                          (paySummary.verifiedAmount > 0 && unbilledOverdue > 0) ? (
+                            <p className="mt-0.5 font-mono text-[10px] text-zinc-700">
+                              {tx('Paid', 'Terbayar')}{' '}
+                              <CurrencyText
+                                amount={paySummary.verifiedAmount}
+                                className="font-semibold"
+                              />
+                              {' · '}
+                              {tx('Remaining', 'Sisa')}{' '}
+                              <CurrencyText
+                                amount={displayedRemaining}
+                                className="font-semibold text-amber-700"
+                              />
+                            </p>
+                          ) : null}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <Separator />
@@ -751,11 +796,24 @@ export function MyBookingsPage() {
                   targetSummary.remainingUncommitted > 0
                     ? targetSummary.remainingUncommitted
                     : proofTarget.totalAmount;
+                const fineStagePresets: string[] = [];
+                if (proofTarget.overdueFine > 0 && proofTarget.damageFine > 0) {
+                  fineStagePresets.push(
+                    tx('Overdue & Damage Fine Settlement', 'Pelunasan Denda Overdue & Kerusakan')
+                  );
+                }
+                if (proofTarget.damageFine > 0) {
+                  fineStagePresets.push(tx('Damage Fine Settlement', 'Pelunasan Denda Kerusakan'));
+                }
+                if (proofTarget.overdueFine > 0) {
+                  fineStagePresets.push(tx('Overdue Fine Settlement', 'Pelunasan Denda Overdue'));
+                }
                 const stagePresets = [
                   tx('Payment 1 (DP)', 'Pembayaran 1 (DP)'),
                   tx('Payment 2', 'Pembayaran 2'),
                   tx('Payment 3', 'Pembayaran 3'),
                   tx('Final Settlement', 'Pelunasan'),
+                  ...fineStagePresets,
                 ];
                 const halfAmount = Math.round(maxPayable / 2);
                 const dp30Amount = Math.round(proofTarget.totalAmount * 0.3);
@@ -998,9 +1056,19 @@ export function MyBookingsPage() {
                       <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                       {selectedPaySummary?.hasUnresolvedRejection
                         ? tx('Re-upload Proof', 'Unggah Ulang Bukti')
-                        : selectedPaySummary && selectedPaySummary.payments.length > 0
-                          ? tx('Add Payment', 'Tambah Pembayaran')
-                          : tx('Upload Proof', 'Unggah Bukti')}
+                        : getEffectiveBookingStatus(selectedBooking, selectedPaySummary ?? undefined) ===
+                              'pending_settlement' ||
+                            getEffectiveBookingStatus(
+                              selectedBooking,
+                              selectedPaySummary ?? undefined
+                            ) === 'completed' ||
+                            (selectedPaySummary?.isBaseFullyPaid &&
+                              (selectedBooking.overdueFine > 0 ||
+                                selectedBooking.damageFine > 0))
+                          ? tx('Pay Remaining / Fine', 'Bayar Sisa / Denda')
+                          : selectedPaySummary && selectedPaySummary.payments.length > 0
+                            ? tx('Add Payment', 'Tambah Pembayaran')
+                            : tx('Upload Proof', 'Unggah Bukti')}
                     </Button>
                   ) : null}
                   {canConfirm ? (

@@ -30,8 +30,12 @@ function makeBooking(overrides: Partial<Booking> = {}): Booking {
 }
 
 describe('getAllowedRollbackTargets', () => {
-  it('allows rolling back completed bookings to active_rent or confirmed', () => {
+  it('allows rolling back completed and pending_settlement bookings to active_rent or confirmed', () => {
     expect(getAllowedRollbackTargets(makeBooking({ bookingStatus: 'completed' }))).toEqual([
+      'active_rent',
+      'confirmed',
+    ]);
+    expect(getAllowedRollbackTargets(makeBooking({ bookingStatus: 'pending_settlement' }))).toEqual([
       'active_rent',
       'confirmed',
     ]);

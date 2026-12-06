@@ -1,5 +1,9 @@
 import { calculateRentalDays } from '@/lib/availability';
-import { getBookingPaymentSummary } from '@/lib/bookingPayments';
+import {
+  getBookingPaymentSummary,
+  getEffectiveBookingStatus,
+  getEffectivePaymentStatus,
+} from '@/lib/bookingPayments';
 import { txStatic } from '@/lib/i18n';
 import { getMembershipBenefits, type PlatformSettings } from '@/lib/membership';
 import { formatDateTime, formatIDR } from '@/lib/utils';
@@ -38,6 +42,17 @@ export function InvoiceDocument({
   settings,
 }: InvoiceDocumentProps) {
   const rentalDays = calculateRentalDays(booking.startDate.toDate(), booking.endDate.toDate());
+  const paymentSummary = getBookingPaymentSummary(booking);
+  const effectiveBookingStatus = getEffectiveBookingStatus(booking, paymentSummary);
+  const effectivePaymentStatus = getEffectivePaymentStatus(booking, paymentSummary);
+  const totalFines = (booking.overdueFine || 0) + (booking.damageFine || 0);
+  const paidBeyondBase = Math.max(0, paymentSummary.verifiedAmount - paymentSummary.baseTotal);
+  const depositDeductedForFines =
+    (effectiveBookingStatus === 'completed' || effectiveBookingStatus === 'pending_settlement') &&
+    booking.deposit > 0 &&
+    totalFines > 0
+      ? Math.min(booking.deposit, Math.max(0, totalFines - paidBeyondBase))
+      : 0;
   const tierBenefits = getMembershipBenefits(booking.membershipTier, settings.tiers);
   const brandFallback = settings.seo.siteName || 'CameraRent';
 
@@ -159,6 +174,15 @@ export function InvoiceDocument({
           },
         ]
       : []),
+    ...(depositDeductedForFines > 0
+      ? [
+          {
+            label: txStatic('Deposit Applied to Fine', 'Potong Deposit untuk Denda'),
+            value: `- ${formatIDR(depositDeductedForFines)}`,
+            accentClass: 'text-emerald-700',
+          },
+        ]
+      : []),
   ];
 
   const policyItems = [
@@ -213,17 +237,17 @@ export function InvoiceDocument({
               ) : null}
               <span
                 className={`inline-flex items-center rounded border px-2.5 py-1 text-[10px] font-semibold uppercase leading-none tracking-wider ${badgeClass(
-                  booking.bookingStatus
+                  effectiveBookingStatus
                 )}`}
               >
-                {booking.bookingStatus.replace(/_/g, ' ')}
+                {effectiveBookingStatus.replace(/_/g, ' ')}
               </span>
               <span
                 className={`inline-flex items-center rounded border px-2.5 py-1 text-[10px] font-semibold uppercase leading-none tracking-wider ${badgeClass(
-                  booking.paymentStatus
+                  effectivePaymentStatus
                 )}`}
               >
-                {txStatic('PAY', 'BAYAR')}: {booking.paymentStatus.replace(/_/g, ' ')}
+                {txStatic('PAY', 'BAYAR')}: {effectivePaymentStatus.replace(/_/g, ' ')}
               </span>
             </div>
           </div>

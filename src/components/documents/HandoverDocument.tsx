@@ -1,4 +1,5 @@
 import { calculateRentalDays } from '@/lib/availability';
+import { getEffectiveBookingStatus } from '@/lib/bookingPayments';
 import { txStatic } from '@/lib/i18n';
 import { getMembershipBenefits, type PlatformSettings } from '@/lib/membership';
 import { formatDateTime, formatIDR } from '@/lib/utils';
@@ -109,7 +110,7 @@ export function HandoverDocument({
             </p>
             <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
               <span className="inline-flex items-center rounded border border-zinc-300 bg-zinc-100 px-2.5 py-1 text-[10px] font-semibold uppercase leading-none tracking-wider text-zinc-700">
-                {booking.bookingStatus.replace(/_/g, ' ')}
+                {getEffectiveBookingStatus(booking).replace(/_/g, ' ')}
               </span>
               <span className="inline-flex items-center rounded border border-zinc-900 bg-zinc-900 px-2.5 py-1 text-[10px] font-semibold uppercase leading-none tracking-wider text-white">
                 {tierBenefits.label}

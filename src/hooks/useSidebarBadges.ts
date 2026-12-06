@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { getEffectiveBookingStatus } from '@/lib/bookingPayments';
 import { useAuth } from '@/hooks/useAuth';
 import { useTenant } from '@/hooks/useTenant';
 import type { Booking, ChatThread } from '@/types/schema';
@@ -48,14 +49,17 @@ export function useSidebarBadges(): SidebarBadgeCounts {
         ]);
 
         const myBookings = bookingsSnap.docs.map((d) => d.data() as Booking);
-        const bookingsActionNeeded = myBookings.filter(
-          (b) =>
-            b.bookingStatus === 'pending_payment' ||
-            b.bookingStatus === 'overdue' ||
-            (b.bookingStatus === 'confirmed' &&
+        const bookingsActionNeeded = myBookings.filter((b) => {
+          const effectiveStatus = getEffectiveBookingStatus(b);
+          return (
+            effectiveStatus === 'pending_payment' ||
+            effectiveStatus === 'overdue' ||
+            effectiveStatus === 'pending_settlement' ||
+            (effectiveStatus === 'confirmed' &&
               Boolean(b.preRentalChecklist) &&
               !b.preRentalChecklist?.confirmedByUserAt)
-        ).length;
+          );
+        }).length;
         const overdueCount = myBookings.filter((b) => b.bookingStatus === 'overdue').length;
         const unreadChats = chatsSnap.docs
           .map((d) => d.data() as ChatThread)
@@ -104,9 +108,13 @@ export function useSidebarBadges(): SidebarBadgeCounts {
       const bookings = bookingsSnap.docs.map((d) => d.data() as Booking);
       const overdueCount = bookings.filter((b) => b.bookingStatus === 'overdue').length;
       const actionableBookings = bookings.filter((b) =>
-        ['waiting_verification', 'pending_payment', 'confirmed', 'overdue'].includes(
-          b.bookingStatus
-        )
+        [
+          'waiting_verification',
+          'pending_payment',
+          'confirmed',
+          'overdue',
+          'pending_settlement',
+        ].includes(getEffectiveBookingStatus(b))
       ).length;
       const inspectionQueue = bookings.filter(
         (b) => b.bookingStatus === 'overdue' || b.bookingStatus === 'confirmed'

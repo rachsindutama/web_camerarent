@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db, storage } from '@/lib/firebase';
+import { getEffectiveBookingStatus } from '@/lib/bookingPayments';
 import { formatDateTime } from '@/lib/utils';
 import { useAuth } from '@/hooks/useAuth';
 import { useI18n } from '@/hooks/useI18n';
@@ -996,7 +997,7 @@ export function ChatPage({ mode }: ChatPageProps) {
                                   <span className="font-mono font-semibold">
                                     {refBooking.invoiceNumber}
                                   </span>
-                                  <StatusBadge status={refBooking.bookingStatus} />
+                                  <StatusBadge status={getEffectiveBookingStatus(refBooking)} />
                                 </div>
                                 <div className="mt-1 flex items-center justify-between opacity-80">
                                   <span>
